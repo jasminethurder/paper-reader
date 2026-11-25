@@ -1,0 +1,228 @@
+import Foundation
+import PaperCore
+
+// 命令行调试工具：
+//   prtool fetch <arxiv链接> <论文目录>
+//   prtool segment <论文目录> [显示的单元数]
+//   prtool build <论文目录> --fake            （假翻译 + 编译，用于测试排版）
+//   prtool translate <论文目录> [--model m] [--effort e] [--limit N] [--concurrency N]
+//   prtool models
+//   prtool ask "问题" [--model m] [--effort e]
+
+setvbuf(stdout, nil, _IONBF, 0)
+let args = Array(CommandLine.arguments.dropFirst())
+
+func option(_ name: String) -> String? {
+    guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+    return args[i + 1]
+}
+
+func fail(_ s: String) -> Never {
+    FileHandle.standardError.write((s + "\n").data(using: .utf8)!)
+    exit(1)
+}
+
+func ctx(_ files: PaperFiles) -> PaperContext {
+    if let data = try? Data(contentsOf: files.metadata), let p = try? JSONDecoder.iso.decode(Paper.self, from: data) {
+        return PaperContext(title: p.title, authors: p.authors, abstract: p.abstract, categories: p.categories)
+    }
+    return PaperContext(title: "", authors: [], abstract: "", categories: [])
+}
+
+await ShellEnvironment.shared.load()
+HTTPClient.shared.configure(mode: .automatic, custom: "")
+
+guard let cmd = args.first else {
+    print("用法见源码注释")
+    exit(0)
+}
+
+switch cmd {
+case "fetch":
+    guard args.count >= 3, let id = ArxivID.parse(args[1]) else { fail("用法：prtool fetch <arxiv> <dir>") }
+    let dir = URL(fileURLWithPath: args[2])
+    let files = PaperFiles(dir: dir)
+    try FileManager.default.ensureDirectory(dir)
+    let meta = try await ArxivClient.fetchMetadata(id)
+    print("标题：\(meta.title)\n作者：\(meta.authors.joined(separator: ", "))\n分类：\(meta.categories)")
+    var p = Paper(id: dir.lastPathComponent, origin: .arxiv, title: meta.title)
+    p.arxivId = meta.id.base; p.arxivVersion = meta.id.version; p.authors = meta.authors; p.abstract = meta.abstract
+    p.categories = meta.categories; p.primaryCategory = meta.primaryCategory; p.published = meta.published
+    try await ArxivClient.downloadPDF(meta.id, to: files.originalPDF) { f in print(String(format: "PDF %.0f%%", f * 100)) }
+    let kind = try await ArxivClient.downloadSource(meta.id, into: files.sourceDir, workDir: dir)
+    p.sourceKind = kind
+    try JSONEncoder.pretty.encode(p).write(to: files.metadata)
+    print("源码类型：\(kind)")
+
+case "segment":
+    guard args.count >= 2 else { fail("用法：prtool segment <dir>") }
+    let files = PaperFiles(dir: URL(fileURLWithPath: args[1]))
+    let project = try LatexProject.detect(root: files.sourceDir)
+    let t0 = Date()
+    let flat = try project.flatten()
+    let doc = LatexSegmenter().segment(flat, mainName: project.mainName)
+    print("主文件 \(project.mainName)，hasBbl=\(project.hasBbl)，展开后 \(flat.utf8.count) 字节，耗时 \(String(format: "%.3f", Date().timeIntervalSince(t0)))s")
+    let chars = doc.units.reduce(0) { $0 + $1.source.count }
+    print("单元 \(doc.units.count) 个，总字符 \(chars)，占位符 \(doc.placeholders.count) 个")
+    let kinds = Dictionary(grouping: doc.units, by: { $0.kind.rawValue }).mapValues(\.count)
+    print("类型分布：\(kinds)")
+    // 往返校验：不翻译时渲染应与展开后的原文一致
+    let back = doc.render(translated: false).text
+    print("往返一致：\(back == flat)")
+    if back != flat {
+        let a = Array(flat.utf8), b = Array(back.utf8)
+        var i = 0
+        while i < min(a.count, b.count), a[i] == b[i] { i += 1 }
+        print("首个差异位置 \(i)：\n原：\(String(decoding: a[max(0, i - 80)..<min(a.count, i + 80)], as: UTF8.self))\n新：\(String(decoding: b[max(0, i - 80)..<min(b.count, i + 80)], as: UTF8.self))")
+    }
+    let show = Int(args.count > 2 ? args[2] : "6") ?? 6
+    for id in doc.unitOrder().prefix(show) {
+        if let u = doc.units.first(where: { $0.id == id }) {
+            print("\n--- 单元 #\(u.id) [\(u.kind.rawValue)] \(u.source.count) 字符")
+            print(u.source.prefix(600))
+        }
+    }
+    try JSONEncoder().encode(doc).write(to: files.segments)
+
+case "build", "translate":
+    guard args.count >= 2 else { fail("用法：prtool \(cmd) <dir>") }
+    let files = PaperFiles(dir: URL(fileURLWithPath: args[1]))
+    let fake = args.contains("--fake")
+    var cfg = PipelineConfig(typeset: TypesetOptions(fonts: CJKFontSet.detectDefault()))
+    cfg.model = option("--model")
+    cfg.effort = option("--effort") ?? "low"
+    cfg.concurrency = Int(option("--concurrency") ?? "4") ?? 4
+    cfg.useGlossary = !fake && !args.contains("--no-glossary")
+    cfg.retranslateAll = args.contains("--fresh")
+    if let e = option("--engine") { cfg.preferredEngine = TeXEngine(rawValue: e) }
+    let limit = Int(option("--limit") ?? "") ?? Int.max
+    let context = ctx(files)
+    let pipeline = TranslationPipeline(files: files, ctx: context, config: cfg, makeTranslator: { glossary in
+        if fake { return FakeUnitTranslator() }
+        let base = Prompts.translationBase(context, glossary: glossary, style: "")
+        return LimitedTranslator(inner: CodexUnitTranslator(baseInstructions: base, model: cfg.model, effort: cfg.effort), limit: limit)
+    }, progress: { p in
+        print(String(format: "[%3.0f%%] %@ %d/%d 失败 %d", p.fraction * 100, p.stage, p.done, p.total, p.failed))
+    })
+    let t0 = Date()
+    let outcome = try await pipeline.run()
+    print("\n结果：PDF=\(outcome.pdf?.path ?? "无") 引擎=\(outcome.engine?.rawValue ?? "-") 单元=\(outcome.total) 失败=\(outcome.failed) 回退=\(outcome.reverted) 耗时=\(Int(Date().timeIntervalSince(t0)))s")
+    if let t = outcome.titleZh { print("中文标题：\(t)") }
+    if let a = outcome.abstractZh { print("中文摘要：\(a.prefix(300))") }
+    for e in outcome.compileErrors.prefix(10) { print("错误：\(e.prefix(300))") }
+    if let m = outcome.message { print(m) }
+
+case "bilingual":
+    guard args.count >= 2 else { fail("用法：prtool bilingual <dir>") }
+    let files = PaperFiles(dir: URL(fileURLWithPath: args[1]))
+    let doc = try JSONDecoder().decode(SegmentedDocument.self, from: Data(contentsOf: files.segments))
+    let project = try LatexProject.detect(root: files.sourceDir)
+    let mainDir = files.buildDir.appendingPathComponent(project.mainFile.relativePath(from: files.sourceDir)).deletingLastPathComponent()
+    BilingualExporter.export(doc, to: files.bilingual, sourceDir: files.sourceDir, buildDir: mainDir)
+    let payload = try JSONDecoder().decode(BilingualExporter.Payload.self, from: Data(contentsOf: files.bilingual))
+    let kinds = Dictionary(grouping: payload.blocks, by: { $0.t }).mapValues(\.count)
+    print("块：\(payload.blocks.count) \(kinds)，标签 \(payload.labels.count)，引用 \(payload.cites.count)，图片 \(payload.images.count)")
+
+case "brief":
+    guard args.count >= 2 else { fail("用法：prtool brief <dir>") }
+    let files = PaperFiles(dir: URL(fileURLWithPath: args[1]))
+    let context = ctx(files)
+    let text = String(PaperText.fullText(files: files).prefix(120_000))
+    var opts = CodexThreadOptions(model: option("--model"), baseInstructions: Prompts.briefBase, lean: true)
+    opts.reasoningSummary = "none"
+    let t0 = Date()
+    let r = try await CodexService.shared.complete(Prompts.briefRequest(context, fullText: text), options: opts, effort: option("--effort") ?? "medium",
+                                                   outputSchema: Prompts.briefSchema, timeout: 900)
+    guard let b = Prompts.parseBrief(r.text) else { fail("无法解析：\(r.text.prefix(500))") }
+    try JSONEncoder.pretty.encode(b).write(to: files.summaryBrief, options: .atomic)
+    print(b.markdown)
+    print("\n耗时 \(Int(Date().timeIntervalSince(t0)))s，输入 \(r.inputTokens) tokens，输出 \(r.outputTokens) tokens")
+
+case "cjk":
+    var preferred = CJKFontSet.detectDefault()
+    if args.contains("--fandol") { preferred = .fandol }
+    if let m = option("--main") { preferred.main = m; preferred.mainBold = nil }
+    if let sf = option("--sans") { preferred.sans = sf; preferred.sansBold = nil }
+    if let it = option("--italic") { preferred.italic = it }
+    print("首选字体：\(preferred.summary)")
+    let t0 = Date()
+    let report = await CJKDoctor.runFullCheck(preferred: preferred, useCache: false)
+    for e in report.toolchain.available {
+        let pk = report.packages[e] ?? []
+        print("\n[\(e.rawValue)] 宏包：" + pk.map { "\($0.file)\($0.found ? "✓" : "✗")" }.joined(separator: " "))
+        if let p = report.probes[e] { print("  样张：\(p.summary)（字体：\(p.fonts.summary)）") }
+        print("  可用：\(report.usable[e]?.summary ?? "否")")
+    }
+    if let b = report.best { print("\n推荐：\(b.0.rawValue) + \(b.1.summary)") }
+    let hint = CJKDoctor.fixHint(report)
+    if !hint.isEmpty { print("建议：\(hint)") }
+    print("耗时 \(String(format: "%.1f", Date().timeIntervalSince(t0)))s")
+
+case "import":
+    guard args.count >= 3 else { fail("用法：prtool import <文件或文件夹> <论文目录>") }
+    let src = URL(fileURLWithPath: args[1])
+    let files = PaperFiles(dir: URL(fileURLWithPath: args[2]))
+    let work = URL(fileURLWithPath: args[2] + "-work")
+    try FileManager.default.ensureDirectory(work)
+    let item = try await LocalImporter.analyze(src, workDir: work)
+    switch item {
+    case .pdf(let u): print("PDF：\(u.lastPathComponent)，前两页 \(LocalImporter.pdfHead(u).count) 字符")
+    case .unsupported(_, let why): print("不支持：\(why)")
+    case .latex(let root, let pdf, let single):
+        print("LaTeX 工程：根目录 \(root.lastPathComponent)，附带 PDF：\(pdf?.lastPathComponent ?? "无")，单文件：\(single?.lastPathComponent ?? "否")")
+        try LocalImporter.copyProject(from: root, singleTex: single, to: files.sourceDir)
+        let copied = FileManager.default.allFiles(under: files.sourceDir).map { $0.relativePath(from: files.sourceDir) }.sorted()
+        print("复制了 \(copied.count) 个文件：\(copied.prefix(12).joined(separator: ", "))\(copied.count > 12 ? " …" : "")")
+        let project = try LatexProject.detect(root: files.sourceDir)
+        let meta = LocalImporter.metadata(project: project)
+        print("主文件：\(project.mainName)\n标题：\(meta.title)\n作者：\(meta.authors.joined(separator: "; "))\n摘要：\(meta.abstract.prefix(160))…")
+        if let pdf { try? FileManager.default.copyItem(at: pdf, to: files.originalPDF) }
+        if !FileManager.default.fileExists(atPath: files.originalPDF.path) {
+            let (u, msg) = await LocalImporter.compileOriginal(files: files, project: project) { print("  " + $0) }
+            print(u != nil ? "原文 PDF：\(LatexCompiler.pageCount(u!)) 页" : "原文 PDF 失败：\(msg)")
+        }
+        var p = Paper(id: files.dir.lastPathComponent, origin: .local, title: meta.title)
+        p.authors = meta.authors; p.abstract = meta.abstract; p.sourceKind = .tarball
+        try JSONEncoder.pretty.encode(p).write(to: files.metadata)
+    }
+    try? FileManager.default.removeItem(at: work)
+
+case "models":
+    let models = try await CodexService.shared.listModels()
+    for m in models { print("\(m.id)\t\(m.displayName)\t默认=\(m.isDefault)\t强度=\(m.efforts.joined(separator: ","))（默认 \(m.defaultEffort)）") }
+    if let rl = await CodexService.shared.rateLimit() { print("额度已用 \(rl.usedPercent)%") }
+
+case "ask":
+    guard args.count >= 2 else { fail("用法：prtool ask <问题>") }
+    let opts = CodexThreadOptions(model: option("--model"), baseInstructions: nil, developerInstructions: "用中文简洁回答。", lean: true)
+    let r = try await CodexService.shared.complete(args[1], options: opts, effort: option("--effort") ?? "low") { ev in
+        if case .text(let t) = ev { print("\r\(t.suffix(80))", terminator: "") }
+    }
+    print("\n\n最终：\(r.text)\ntokens in=\(r.inputTokens) out=\(r.outputTokens)")
+
+default:
+    fail("未知命令 \(cmd)")
+}
+
+await CodexService.shared.shutdown()
+
+/// 测试用：只翻译前 N 个片段，其余返回空（保持英文）
+struct LimitedTranslator: UnitTranslator {
+    let inner: UnitTranslator
+    let limit: Int
+    static let counter = Counter()
+    func translate(_ items: [(id: Int, source: String)], retryNote: String?) async throws -> [Int: String] {
+        let allowed = await Self.counter.take(items.count, limit: limit)
+        if allowed == 0 { return Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.source) }) }
+        return try await inner.translate(Array(items.prefix(allowed)), retryNote: retryNote)
+    }
+}
+
+actor Counter {
+    var used = 0
+    func take(_ n: Int, limit: Int) -> Int {
+        let a = max(0, min(n, limit - used))
+        used += a
+        return a
+    }
+}

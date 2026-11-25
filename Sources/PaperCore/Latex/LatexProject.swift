@@ -1,0 +1,171 @@
+import Foundation
+
+public enum LatexProjectError: LocalizedError {
+    case noMainFile
+    case unreadable(String)
+    public var errorDescription: String? {
+        switch self {
+        case .noMainFile: return "源码中找不到主 .tex 文件（包含 \\documentclass 和 \\begin{document}）"
+        case .unreadable(let f): return "无法读取文件：\(f)"
+        }
+    }
+}
+
+/// LaTeX 工程：定位主文件，并把正文中 \input / \include 的文件展开成单个文件
+public struct LatexProject: Sendable {
+    public let root: URL
+    public let mainFile: URL
+    public var mainName: String { mainFile.lastPathComponent }
+    /// 编译器提示（来自 arXiv 的 00README.json）
+    public var compilerHint: String?
+    /// 源码中是否自带 .bbl
+    public var hasBbl: Bool
+
+    public static func detect(root: URL) throws -> LatexProject {
+        let fm = FileManager.default
+        var hint: String? = nil
+        var main: URL? = nil
+
+        // 1. arXiv 的 00README.json
+        let readme = root.appendingPathComponent("00README.json")
+        if let data = try? Data(contentsOf: readme),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let sources = obj["sources"] as? [[String: Any]] {
+                for s in sources where (s["usage"] as? String) == "toplevel" {
+                    if let f = s["filename"] as? String {
+                        let u = root.appendingPathComponent(f)
+                        if fm.fileExists(atPath: u.path), u.pathExtension.lowercased() == "tex" { main = u; break }
+                    }
+                }
+            }
+            if let p = obj["process"] as? [String: Any], let c = p["compiler"] as? String { hint = c }
+        }
+
+        // 2. 扫描所有 .tex
+        if main == nil {
+            let texFiles = fm.allFiles(under: root).filter { $0.pathExtension.lowercased() == "tex" }
+            var candidates: [(URL, Int)] = []
+            for f in texFiles {
+                guard let s = TextFile.read(f) else { continue }
+                let stripped = LatexComments.strip(s)
+                if stripped.contains("\\documentclass") && stripped.contains("\\begin{document}") {
+                    candidates.append((f, s.utf8.count))
+                }
+            }
+            let preferred = ["main.tex", "ms.tex", "paper.tex", "arxiv.tex", "article.tex", "manuscript.tex", "root.tex"]
+            if let p = candidates.first(where: { preferred.contains($0.0.lastPathComponent.lowercased()) }) {
+                main = p.0
+            } else {
+                // 优先根目录、其次体积最大
+                let sorted = candidates.sorted { a, b in
+                    let da = a.0.deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL
+                    let db = b.0.deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL
+                    if da != db { return da }
+                    return a.1 > b.1
+                }
+                main = sorted.first?.0
+            }
+        }
+        guard let mainFile = main else { throw LatexProjectError.noMainFile }
+        let base = mainFile.deletingPathExtension().lastPathComponent
+        let hasBbl = fm.fileExists(atPath: mainFile.deletingLastPathComponent().appendingPathComponent(base + ".bbl").path)
+        return LatexProject(root: root, mainFile: mainFile, compilerHint: hint, hasBbl: hasBbl)
+    }
+
+    /// 展开后的完整主文件（注释已去除，正文中的 \input/\include 已内联）
+    public func flatten() throws -> String {
+        guard let raw = TextFile.read(mainFile) else { throw LatexProjectError.unreadable(mainName) }
+        let text = LatexComments.strip(raw)
+        let sc = LatexScanner(text)
+        guard let bd = sc.findBeginDocument() else { return text }
+        let preamble = sc.string(0..<bd)
+        let body = sc.string(bd..<sc.n)
+        var visited: Set<String> = [mainFile.standardizedFileURL.path]
+        let expanded = expandIncludes(body, baseDir: mainFile.deletingLastPathComponent(), depth: 0, visited: &visited)
+        return preamble + expanded
+    }
+
+    static let includeCommands: Set<String> = ["input", "include", "subfile", "subfileinclude"]
+
+    func resolve(_ name: String, baseDir: URL) -> URL? {
+        var n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if n.hasPrefix("\"") && n.hasSuffix("\"") && n.count >= 2 { n = String(n.dropFirst().dropLast()) }
+        guard !n.isEmpty, !n.contains("\\") else { return nil }
+        let fm = FileManager.default
+        for dir in [root, baseDir] {
+            for candidate in [n, n + ".tex"] {
+                let u = dir.appendingPathComponent(candidate)
+                if fm.fileExists(atPath: u.path), !fm.isDirectory(u) {
+                    // 防止路径逃逸出源码目录
+                    if u.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path) { return u }
+                }
+            }
+        }
+        return nil
+    }
+
+    func expandIncludes(_ text: String, baseDir: URL, depth: Int, visited: inout Set<String>) -> String {
+        guard depth < 12 else { return text }
+        let sc = LatexScanner(text)
+        let b = sc.b
+        let n = b.count
+        var out = [UInt8]()
+        out.reserveCapacity(n)
+        var i = 0
+        while i < n {
+            let c = b[i]
+            if c == LatexScanner.backslash, let (name, j) = sc.commandName(at: i) {
+                if name == "begin", let (env, k) = sc.envName(after: j), LatexComments.verbatimEnvs.contains(env) {
+                    let end = sc.findEnvEnd(env, from: k, verbatim: true) ?? n
+                    out.append(contentsOf: b[i..<end]); i = end; continue
+                }
+                if Self.includeCommands.contains(name) {
+                    var k = sc.skipSpaces(j, allowNewline: false)
+                    var argName: String? = nil
+                    var end = k
+                    if k < n, b[k] == LatexScanner.lbrace, let e = sc.matchingBrace(k) {
+                        argName = sc.string((k + 1)..<e)
+                        end = e + 1
+                    } else if name == "input" {
+                        // \input file 形式
+                        var m = k
+                        while m < n, !LatexScanner.isSpace(b[m]), b[m] != LatexScanner.newline, b[m] != LatexScanner.lbrace, b[m] != LatexScanner.backslash { m += 1 }
+                        if m > k { argName = sc.string(k..<m); end = m }
+                    }
+                    if let argName, let url = resolve(argName, baseDir: baseDir), !visited.contains(url.standardizedFileURL.path),
+                       var sub = TextFile.read(url) {
+                        visited.insert(url.standardizedFileURL.path)
+                        sub = LatexComments.strip(sub)
+                        // 子文件（subfiles 包）只取正文
+                        let ssc = LatexScanner(sub)
+                        if let bd = ssc.findBeginDocument() {
+                            let start = bd + "\\begin{document}".utf8.count
+                            let stop = ssc.findEndDocument(from: start) ?? ssc.n
+                            sub = ssc.string(start..<stop)
+                        }
+                        if let r = sub.range(of: "\\endinput") { sub = String(sub[..<r.lowerBound]) }
+                        let expanded = expandIncludes(sub, baseDir: url.deletingLastPathComponent(), depth: depth + 1, visited: &visited)
+                        if name == "include" || name == "subfileinclude" {
+                            out.append(contentsOf: Array("\\clearpage\n".utf8))
+                            out.append(contentsOf: Array(expanded.utf8))
+                            out.append(contentsOf: Array("\n\\clearpage ".utf8))
+                        } else {
+                            out.append(contentsOf: Array(expanded.utf8))
+                            // 文件末尾的换行与 TeX 的行为保持一致
+                            if !expanded.hasSuffix("\n") { out.append(LatexScanner.space) }
+                        }
+                        i = end
+                        k = end
+                        continue
+                    }
+                }
+                out.append(contentsOf: b[i..<j])
+                i = j
+                continue
+            }
+            out.append(c)
+            i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+}

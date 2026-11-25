@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html class="transparent">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="vendor/katex/katex.min.css">
+<link rel="stylesheet" href="common.css">
+<style>
+  body { padding: 14px 18px 40px; font-size: 14px; line-height: 1.75; }
+  #content { max-width: 860px; margin: 0 auto; }
+  .md h2:first-child { margin-top: 0; }
+  .md h2 { display: flex; align-items: center; gap: 8px; }
+  .empty { color: var(--fg-faint); text-align: center; margin-top: 30vh; }
+</style>
+<script src="vendor/katex/katex.min.js"></script>
+<script src="vendor/marked.min.js"></script>
+<script src="md.js"></script>
+</head>
+<body>
+<div id="content" class="md"></div>
+<script>
+  let lastText = null;
+  let pending = null;
+  window.setMarkdown = function (text, streaming) {
+    if (text === lastText) return;
+    lastText = text;
+    // 合并到下一帧渲染，保证流式更新顺滑
+    pending = { text, streaming };
+    requestAnimationFrame(() => {
+      if (!pending) return;
+      const { text, streaming } = pending;
+      pending = null;
+      const el = document.getElementById("content");
+      const nearBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
+      el.innerHTML = renderMarkdown(text || "") ;
+      if (streaming) {
+        const last = el.lastElementChild || el;
+        last.classList.add("cursor");
+        if (nearBottom) window.scrollTo(0, document.body.scrollHeight);
+      }
+    });
+  };
+  window.setFontSize = function (px) { document.body.style.fontSize = px + "px"; };
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest("a");
+    if (a && a.href) { e.preventDefault(); bridge({ action: "open", url: a.href }); }
+  });
+  bridge({ action: "ready" });
+</script>
+</body>
+</html>

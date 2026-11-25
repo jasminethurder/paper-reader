@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html class="transparent">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="vendor/katex/katex.min.css">
+<link rel="stylesheet" href="common.css">
+<style>
+  body { padding: 12px 14px 24px; font-size: 13.5px; line-height: 1.7; }
+  .msg { margin: 0 0 16px; position: relative; }
+  .msg.user { display: flex; flex-direction: column; align-items: flex-end; }
+  .bubble-user {
+    background: var(--user-bubble); color: var(--user-fg);
+    padding: 7px 12px; border-radius: 14px 14px 4px 14px;
+    max-width: 88%; white-space: pre-wrap; word-break: break-word;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+  }
+  .quote {
+    max-width: 88%; margin-bottom: 4px; padding: 4px 10px;
+    border-left: 3px solid var(--quote); background: var(--bg-soft);
+    border-radius: 0 8px 8px 0; color: var(--fg-soft); font-size: 12px;
+    display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .msg.assistant .body { padding: 2px 2px; word-break: break-word; }
+  .msg.assistant.failed .body { color: #d0473b; }
+  .meta { font-size: 11px; color: var(--fg-faint); margin-top: 4px; display: flex; gap: 10px; align-items: center; opacity: 0; transition: opacity .15s; }
+  .msg:hover .meta { opacity: 1; }
+  .meta button {
+    border: none; background: none; color: var(--fg-faint); cursor: pointer; font-size: 11px; padding: 2px 4px; border-radius: 4px;
+    font-family: inherit;
+  }
+  .meta button:hover { background: var(--accent-soft); color: var(--accent); }
+  .status { color: var(--fg-faint); font-size: 12px; display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; }
+  .dots span { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); margin-right: 3px; animation: bounce 1.2s infinite ease-in-out; }
+  .dots span:nth-child(2) { animation-delay: .15s; } .dots span:nth-child(3) { animation-delay: .3s; }
+  @keyframes bounce { 0%, 80%, 100% { transform: scale(.6); opacity: .4; } 40% { transform: scale(1); opacity: 1; } }
+  details.reasoning { font-size: 12px; color: var(--fg-faint); margin: 0 0 8px; }
+  details.reasoning summary { cursor: pointer; user-select: none; }
+  details.reasoning .r { white-space: pre-wrap; padding: 6px 10px; border-left: 2px solid var(--border); margin-top: 4px; max-height: 220px; overflow-y: auto; }
+</style>
+<script src="vendor/katex/katex.min.js"></script>
+<script src="vendor/marked.min.js"></script>
+<script src="md.js"></script>
+</head>
+<body>
+<div id="list"></div>
+<div id="status"></div>
+<script>
+  const rendered = new Map(); // id -> text
+  let state = { messages: [], responding: false, status: "", reasoning: "" };
+
+  function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; }
+
+  function buildMessage(m) {
+    const wrap = el("div", "msg " + m.role + (m.failed ? " failed" : ""));
+    wrap.dataset.id = m.id;
+    if (m.role === "user") {
+      if (m.quote) wrap.appendChild(el("div", "quote", escapeHtml(m.quote)));
+      const b = el("div", "bubble-user"); b.textContent = m.text; wrap.appendChild(b);
+    } else {
+      wrap.appendChild(el("div", "body md"));
+      const meta = el("div", "meta");
+      const label = [m.model, m.effortLabel].filter(Boolean).join(" · ");
+      if (label) meta.appendChild(el("span", "", escapeHtml(label)));
+      const copy = el("button", "", "复制"); copy.onclick = () => bridge({ action: "copy", id: m.id });
+      const note = el("button", "", "加入笔记"); note.onclick = () => bridge({ action: "note", id: m.id });
+      const del = el("button", "", "删除"); del.onclick = () => bridge({ action: "delete", id: m.id });
+      meta.append(copy, note, del);
+      wrap.appendChild(meta);
+    }
+    return wrap;
+  }
+
+  function updateBody(wrap, m, streaming) {
+    if (m.role !== "assistant") return;
+    const body = wrap.querySelector(".body");
+    body.innerHTML = renderMarkdown(m.text || "");
+    if (streaming) (body.lastElementChild || body).classList.add("cursor");
+  }
+
+  window.render = function (s) {
+    state = s;
+    const list = document.getElementById("list");
+    const nearBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 120;
+    const ids = new Set(s.messages.map((m) => m.id));
+    // 删除不存在的
+    for (const child of Array.from(list.children)) {
+      if (!ids.has(child.dataset.id)) { list.removeChild(child); rendered.delete(child.dataset.id); }
+    }
+    s.messages.forEach((m, idx) => {
+      let wrap = list.querySelector('[data-id="' + m.id + '"]');
+      const isLast = idx === s.messages.length - 1;
+      const streaming = s.responding && isLast && m.role === "assistant";
+      const key = m.text + "|" + streaming + "|" + m.failed;
+      if (!wrap) {
+        wrap = buildMessage(m);
+        list.appendChild(wrap);
+        rendered.set(m.id, null);
+      }
+      if (rendered.get(m.id) !== key) {
+        updateBody(wrap, m, streaming);
+        wrap.classList.toggle("failed", !!m.failed);
+        rendered.set(m.id, key);
+      }
+    });
+    const st = document.getElementById("status");
+    st.innerHTML = "";
+    if (s.responding) {
+      if (s.reasoning) {
+        const d = el("details", "reasoning");
+        d.open = false;
+        d.appendChild(el("summary", "", "思考过程"));
+        const r = el("div", "r"); r.textContent = s.reasoning; d.appendChild(r);
+        st.appendChild(d);
+      }
+      const lastMsg = s.messages[s.messages.length - 1];
+      if (!lastMsg || !lastMsg.text) {
+        const row = el("div", "status");
+        row.appendChild(el("span", "dots", "<span></span><span></span><span></span>"));
+        row.appendChild(el("span", "", escapeHtml(s.status || "正在思考…")));
+        st.appendChild(row);
+      }
+    }
+    if (nearBottom || s.scrollToBottom) window.scrollTo(0, document.body.scrollHeight);
+  };
+
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest("a");
+    if (a && a.href) { e.preventDefault(); bridge({ action: "open", url: a.href }); }
+  });
+  bridge({ action: "ready" });
+</script>
+</body>
+</html>

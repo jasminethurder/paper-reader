@@ -1,0 +1,258 @@
+import Foundation
+
+public struct ArxivMetadata: Codable, Hashable, Sendable {
+    public var id: ArxivID
+    public var title: String
+    public var abstract: String
+    public var authors: [String]
+    public var published: Date?
+    public var updated: Date?
+    public var categories: [String]
+    public var primaryCategory: String?
+    public var comment: String?
+    public var journalRef: String?
+    public var doi: String?
+}
+
+public enum SourceKind: String, Codable, Sendable {
+    case tarball      // gzip 压缩的 tar 包（最常见）
+    case singleTex    // 单个 gzip 压缩的 tex 文件
+    case pdfOnly      // 作者只提交了 PDF
+    case unavailable
+}
+
+public enum ArxivError: LocalizedError {
+    case invalidInput(String)
+    case notFound(String)
+    case badResponse(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidInput(let s): return "无法识别的 arXiv 链接或编号：\(s)"
+        case .notFound(let s): return "arXiv 上找不到论文：\(s)"
+        case .badResponse(let s): return "arXiv 返回了无法解析的数据：\(s)"
+        }
+    }
+}
+
+public enum ArxivClient {
+    static let apiBase = "https://export.arxiv.org/api/query"
+
+    /// 获取论文元数据（Atom API）
+    public static func fetchMetadata(_ id: ArxivID) async throws -> ArxivMetadata {
+        var comps = URLComponents(string: apiBase)!
+        comps.queryItems = [URLQueryItem(name: "id_list", value: id.versioned), URLQueryItem(name: "max_results", value: "1")]
+        let (data, resp) = try await HTTPClient.shared.data(from: comps.url!)
+        guard resp.statusCode == 200 else { throw HTTPError.status(resp.statusCode, comps.url!) }
+        let entries = AtomFeedParser.parse(data)
+        guard let first = entries.first else { throw ArxivError.notFound(id.versioned) }
+        return first
+    }
+
+    /// 搜索 arXiv（标题/作者/摘要等）
+    public static func search(_ query: String, start: Int = 0, max: Int = 25, sortByDate: Bool = false) async throws -> [ArxivMetadata] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        var searchQuery: String
+        if q.contains(":") {
+            searchQuery = q   // 允许高级语法：ti:xxx AND au:yyy、cat:cs.CL
+        } else {
+            let words = q.split(whereSeparator: { $0.isWhitespace }).map { "all:\($0)" }
+            searchQuery = words.joined(separator: " AND ")
+        }
+        var comps = URLComponents(string: apiBase)!
+        comps.queryItems = [
+            URLQueryItem(name: "search_query", value: searchQuery),
+            URLQueryItem(name: "start", value: String(start)),
+            URLQueryItem(name: "max_results", value: String(max)),
+            URLQueryItem(name: "sortBy", value: sortByDate ? "submittedDate" : "relevance"),
+            URLQueryItem(name: "sortOrder", value: "descending"),
+        ]
+        let (data, resp) = try await HTTPClient.shared.data(from: comps.url!)
+        guard resp.statusCode == 200 else { throw HTTPError.status(resp.statusCode, comps.url!) }
+        return AtomFeedParser.parse(data)
+    }
+
+    public static func pdfURL(_ id: ArxivID) -> URL { URL(string: "https://arxiv.org/pdf/\(id.versioned)")! }
+    public static func sourceURL(_ id: ArxivID) -> URL { URL(string: "https://arxiv.org/e-print/\(id.versioned)")! }
+
+    public static func downloadPDF(_ id: ArxivID, to dest: URL, progress: (@Sendable (Double) -> Void)? = nil) async throws {
+        _ = try await HTTPClient.shared.download(from: pdfURL(id), to: dest, progress: progress)
+        // 校验确实是 PDF
+        let head = try FileHandle(forReadingFrom: dest).read(upToCount: 5) ?? Data()
+        if !head.starts(with: Array("%PDF".utf8)) {
+            throw ArxivError.badResponse("下载的 PDF 文件无效")
+        }
+    }
+
+    /// 下载并解压 LaTeX 源码到 `sourceDir`。返回源码类型。
+    public static func downloadSource(_ id: ArxivID, into sourceDir: URL, workDir: URL, progress: (@Sendable (Double) -> Void)? = nil) async throws -> SourceKind {
+        let raw = workDir.appendingPathComponent("eprint.download")
+        let resp: HTTPURLResponse
+        do {
+            resp = try await HTTPClient.shared.download(from: sourceURL(id), to: raw, progress: progress)
+        } catch HTTPError.status(let code, _) where code == 403 || code == 404 {
+            return .unavailable
+        }
+        defer { try? FileManager.default.removeItem(at: raw) }
+        _ = resp
+        return try await extractSource(raw, into: sourceDir)
+    }
+
+    /// 根据文件头判断格式并解压
+    public static func extractSource(_ file: URL, into sourceDir: URL) async throws -> SourceKind {
+        let fm = FileManager.default
+        let head = (try? FileHandle(forReadingFrom: file).read(upToCount: 512)) ?? Data()
+        let bytes = [UInt8](head)
+        if bytes.starts(with: Array("%PDF".utf8)) { return .pdfOnly }
+        if fm.fileExists(atPath: sourceDir.path) { try fm.removeItem(at: sourceDir) }
+        try fm.ensureDirectory(sourceDir)
+
+        let isGzip = bytes.count >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+        if isGzip {
+            // 尝试作为 tar.gz 列出内容
+            let list = try await ProcessRunner.run("/usr/bin/tar", ["-tzf", file.path], timeout: 120)
+            if list.succeeded && !list.stdout.isEmpty {
+                let r = try await ProcessRunner.run("/usr/bin/tar", ["-xzf", file.path, "-C", sourceDir.path], timeout: 300)
+                if !r.succeeded { throw ArxivError.badResponse("解压源码失败：\(r.stderr.prefix(300))") }
+                sanitize(sourceDir)
+                return .tarball
+            }
+            // 单个 gzip 文件：复制为 .gz 后 gunzip
+            let gz = sourceDir.appendingPathComponent("main.tex.gz")
+            try fm.copyItem(at: file, to: gz)
+            let r = try await ProcessRunner.run("/usr/bin/gunzip", ["-f", gz.path], timeout: 120)
+            if !r.succeeded { throw ArxivError.badResponse("解压源码失败：\(r.stderr.prefix(300))") }
+            let out = sourceDir.appendingPathComponent("main.tex")
+            let h2 = [UInt8]((try? FileHandle(forReadingFrom: out).read(upToCount: 8)) ?? Data())
+            if h2.starts(with: Array("%PDF".utf8)) { try? fm.removeItem(at: sourceDir); return .pdfOnly }
+            return .singleTex
+        }
+        // 非压缩 tar
+        if bytes.count > 262, String(bytes: bytes[257..<262], encoding: .ascii) == "ustar" {
+            let r = try await ProcessRunner.run("/usr/bin/tar", ["-xf", file.path, "-C", sourceDir.path], timeout: 300)
+            if !r.succeeded { throw ArxivError.badResponse("解压源码失败") }
+            sanitize(sourceDir)
+            return .tarball
+        }
+        // 纯文本 tex
+        if let s = TextFile.read(file), s.contains("\\documentclass") || s.contains("\\begin{document}") {
+            try TextFile.write(s, to: sourceDir.appendingPathComponent("main.tex"))
+            return .singleTex
+        }
+        try? fm.removeItem(at: sourceDir)
+        return .unavailable
+    }
+
+    /// 删除解压出的符号链接，防止指向目录外
+    static func sanitize(_ dir: URL) {
+        let fm = FileManager.default
+        guard let e = fm.enumerator(at: dir, includingPropertiesForKeys: [.isSymbolicLinkKey], options: []) else { return }
+        for case let url as URL in e {
+            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    /// 获取 BibTeX
+    public static func fetchBibTeX(_ id: ArxivID) async throws -> String {
+        let url = URL(string: "https://arxiv.org/bibtex/\(id.base)")!
+        let (data, resp) = try await HTTPClient.shared.data(from: url)
+        guard resp.statusCode == 200, let s = String(data: data, encoding: .utf8), s.contains("@") else {
+            throw ArxivError.badResponse("BibTeX")
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 本地生成 BibTeX（网络不可用时的后备）
+    public static func localBibTeX(title: String, authors: [String], year: Int?, arxivId: String?, primaryCategory: String?) -> String {
+        let firstAuthorLast = authors.first?.split(separator: " ").last.map(String.init)?.lowercased() ?? "anon"
+        let firstWord = title.split(separator: " ").first.map { $0.lowercased().filter { $0.isLetter } } ?? "paper"
+        let key = "\(firstAuthorLast)\(year.map(String.init) ?? "")\(firstWord)"
+        var lines = ["@misc{\(key),", "  title = {\(title)},", "  author = {\(authors.joined(separator: " and "))},"]
+        if let year { lines.append("  year = {\(year)},") }
+        if let arxivId {
+            lines.append("  eprint = {\(arxivId)},")
+            lines.append("  archivePrefix = {arXiv},")
+            if let primaryCategory { lines.append("  primaryClass = {\(primaryCategory)},") }
+            lines.append("  url = {https://arxiv.org/abs/\(arxivId)},")
+        }
+        lines.append("}")
+        return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - Atom 解析
+
+final class AtomFeedParser: NSObject, XMLParserDelegate {
+    private var entries: [ArxivMetadata] = []
+    private var inEntry = false
+    private var inAuthor = false
+    private var text = ""
+    private var f: [String: String] = [:]
+    private var authors: [String] = []
+    private var categories: [String] = []
+    private var primary: String?
+
+    static func parse(_ data: Data) -> [ArxivMetadata] {
+        let p = AtomFeedParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = p
+        parser.shouldProcessNamespaces = false
+        parser.parse()
+        return p.entries
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        text = ""
+        switch elementName {
+        case "entry":
+            inEntry = true; f = [:]; authors = []; categories = []; primary = nil
+        case "author":
+            inAuthor = true
+        case "category":
+            if inEntry, let t = attributeDict["term"] { categories.append(t) }
+        case "arxiv:primary_category":
+            if inEntry { primary = attributeDict["term"] }
+        default: break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        guard inEntry else { return }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch elementName {
+        case "name": if inAuthor { authors.append(Self.clean(value)) }
+        case "author": inAuthor = false
+        case "id", "title", "summary", "published", "updated", "arxiv:comment", "arxiv:journal_ref", "arxiv:doi":
+            if !inAuthor { f[elementName] = value }
+        case "entry":
+            inEntry = false
+            if let idStr = f["id"], !idStr.contains("api/errors"), let id = ArxivID.parse(idStr), let title = f["title"], title != "Error" {
+                let iso = ISO8601DateFormatter()
+                entries.append(ArxivMetadata(
+                    id: id,
+                    title: Self.clean(title),
+                    abstract: Self.clean(f["summary"] ?? ""),
+                    authors: authors,
+                    published: f["published"].flatMap { iso.date(from: $0) },
+                    updated: f["updated"].flatMap { iso.date(from: $0) },
+                    categories: categories,
+                    primaryCategory: primary ?? categories.first,
+                    comment: f["arxiv:comment"].map(Self.clean),
+                    journalRef: f["arxiv:journal_ref"].map(Self.clean),
+                    doi: f["arxiv:doi"]
+                ))
+            }
+        default: break
+        }
+        text = ""
+    }
+
+    static func clean(_ s: String) -> String {
+        s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
