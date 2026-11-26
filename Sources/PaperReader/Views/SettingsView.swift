@@ -56,7 +56,7 @@ struct GeneralSettings: View {
             }
             Section("阅读") {
                 Picker("默认阅读模式", selection: $model.settings.defaultReadingMode) {
-                    ForEach(ReadingMode.allCases) { Text($0.label).tag($0) }
+                    ForEach(ReadingMode.standard) { Text($0.label).tag($0) }
                 }
                 Toggle("对照模式同步滚动", isOn: $model.settings.syncScroll)
                 Toggle("对照模式点击段落时定位另一侧", isOn: $model.settings.clickToLocate)

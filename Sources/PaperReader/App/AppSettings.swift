@@ -120,13 +120,28 @@ struct AppSettings: Codable, Equatable {
 
 enum ReadingMode: String, Codable, CaseIterable, Identifiable {
     case original, translated, sideBySide, bilingual
+    /// 网页导入的论文：在 app 内打开原网站（交互图表、视频都能用）
+    case web
+    /// 网页导入的论文：原网站，每段下面插入译文
+    case webTranslated
     var id: String { rawValue }
+
+    /// 所有论文都有的四种模式
+    static let standard: [ReadingMode] = [.original, .translated, .sideBySide, .bilingual]
+    /// 网页导入的论文多两种
+    static let forWebPapers: [ReadingMode] = standard + [.web, .webTranslated]
+
+    var isPDF: Bool { self == .original || self == .translated || self == .sideBySide }
+    var isWeb: Bool { self == .web || self == .webTranslated }
+
     var label: String {
         switch self {
         case .original: return "原文"
         case .translated: return "中文"
         case .sideBySide: return "对照"
         case .bilingual: return "双语"
+        case .web: return "网页"
+        case .webTranslated: return "网页翻译"
         }
     }
     var symbol: String {
@@ -135,6 +150,8 @@ enum ReadingMode: String, Codable, CaseIterable, Identifiable {
         case .translated: return "character.book.closed.zh"
         case .sideBySide: return "rectangle.split.2x1"
         case .bilingual: return "text.justify.leading"
+        case .web: return "globe"
+        case .webTranslated: return "globe.asia.australia"
         }
     }
     var help: String {
@@ -143,6 +160,8 @@ enum ReadingMode: String, Codable, CaseIterable, Identifiable {
         case .translated: return "编译后的中文 PDF"
         case .sideBySide: return "左右对照：原文与中文 PDF 同步滚动"
         case .bilingual: return "逐段双语对照（网页排版，可调字号）"
+        case .web: return "在 app 内打开原网页（交互图表、视频都能用，需要联网）"
+        case .webTranslated: return "原网页，每段下面显示译文"
         }
     }
 }

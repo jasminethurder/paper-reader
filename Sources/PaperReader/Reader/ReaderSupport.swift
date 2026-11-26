@@ -8,6 +8,8 @@ import PaperCore
 struct ReaderActions {
     var paperId: String
     var mode: ReadingMode
+    /// 这篇论文可用的模式（网页导入的论文多两种）
+    var modes: [ReadingMode]
     var isPDF: Bool
     var canGoBack: Bool
     var canGoForward: Bool
@@ -35,7 +37,7 @@ struct ReaderCommands: Commands {
 
     var body: some Commands {
         CommandMenu("阅读") {
-            ForEach(Array(ReadingMode.allCases.enumerated()), id: \.element) { k, m in
+            ForEach(Array((reader?.modes ?? ReadingMode.standard).enumerated()), id: \.element) { k, m in
                 Button {
                     reader?.setMode(m)
                 } label: {

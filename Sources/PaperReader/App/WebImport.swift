@@ -107,6 +107,15 @@ final class WebPageLoader: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 }
 
 extension AppModel {
+    /// 应用内打开网页时使用的代理（与下载、Codex 一致；“跟随系统”时返回 nil）
+    var webProxy: ShellEnvironment.ProxySetting? {
+        switch settings.proxyMode {
+        case .custom: return ShellEnvironment.parseProxy(settings.customProxy)
+        case .automatic: return ShellEnvironment.shared.proxyFromEnvironment
+        case .system, .direct: return nil
+        }
+    }
+
     /// 粘贴的链接：arXiv → 按 arXiv 论文添加；其它网页或 PDF 链接 → 网页导入
     func addLink(_ input: String, collection: String? = nil) {
         let s = input.trimmingCharacters(in: .whitespacesAndNewlines)
