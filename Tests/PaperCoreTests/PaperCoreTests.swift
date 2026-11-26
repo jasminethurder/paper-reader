@@ -314,3 +314,114 @@ struct NoteLinkTests {
         #expect(NoteLinks.parse("pr-page:original:0") == nil)
     }
 }
+
+// MARK: - 网页导入
+
+@Suite("网页导入")
+struct WebImportTests {
+    static let sampleJSON = #"""
+    {"url":"https://example.com/blog/report","title":"Report X: Understand More","subtitle":"A subtitle here","authors":["Example Team"],
+     "date":"2026-11-23T08:00:00.000Z","siteName":"example.com","description":"","bibtex":"","pdfURL":"","arxivId":"","lang":"en",
+     "blocks":[
+      {"k":"fig","img":"https://example.com/a.png","video":"https://example.com/v.mp4","caption":"Demo video of the robot."},
+      {"k":"h","level":2,"text":"Introduction"},
+      {"k":"p","text":"We study robust learning with many robots and few labels in the real world."},
+      {"k":"li","text":"First contribution of the work."},
+      {"k":"fig","link":"https://example.com/chart.html","caption":"Interactive scaling chart."},
+      {"k":"code","text":"pip install x"},
+      {"k":"table","text":"A | B\n1 | 2","caption":"Results table."},
+      {"k":"p","text":"12.5"},
+      {"k":"h","level":2,"text":"References"},
+      {"k":"li","text":"Some paper (2025)","ref":true},
+      {"k":"newkind","text":"unknown block kinds are kept as text"}
+     ]}
+    """#
+
+    func doc() throws -> WebDocument { try JSONDecoder().decode(WebDocument.self, from: Data(Self.sampleJSON.utf8)) }
+
+    @Test("解析提取结果、需要翻译的内容、引用信息")
+    func model() throws {
+        let d = try doc()
+        #expect(d.bibtex == nil && d.pdfURL == nil && d.arxivId == nil)
+        #expect(d.publishedDate != nil)
+        let keys = d.translatableItems.map(\.key)
+        // 标题、副标题、视频说明、标题、段落、列表项、图注、表注、“References” 标题；不含代码、表格内容、纯数字、参考文献条目
+        #expect(keys == ["title", "subtitle", "c0", "t1", "t2", "t3", "c4", "c6", "t8"])
+        #expect(d.citation.contains("@misc{") && d.citation.contains("url = {https://example.com/blog/report}"))
+        #expect(d.fullText.contains("## Introduction"))
+    }
+
+    @Test("链接规范化：去掉跟踪参数与锚点，ID 稳定")
+    func urls() {
+        let u = WebURL.normalize("https://x2robot.com/blogs/wall-oss-1-en/?utm_source=chatgpt.com#top")
+        #expect(u?.absoluteString == "https://x2robot.com/blogs/wall-oss-1-en/")
+        #expect(WebURL.normalize("example.com/a?id=3&utm_medium=x")?.absoluteString == "https://example.com/a?id=3")
+        #expect(WebURL.normalize("not a url") == nil)
+        #expect(WebURL.paperId(for: u!) == WebURL.paperId(for: WebURL.normalize("https://x2robot.com/blogs/wall-oss-1-en/?utm_source=x")!))
+    }
+
+    /// 生成一张测试用的 PNG 图片
+    func writePNG(to url: URL) throws {
+        let ctx = try #require(CGContext(data: nil, width: 400, height: 240, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 240))
+        let img = try #require(ctx.makeImage())
+        let dest = try #require(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, img, nil)
+        #expect(CGImageDestinationFinalize(dest))
+    }
+
+    @Test("排成原文 PDF 与中文 PDF：分页、图片、文字可提取")
+    func render() throws {
+        var d = try doc()
+        // 加长正文，确保跨页
+        for k in 0..<40 { d.blocks.insert(.init(k: "p", text: "Paragraph \(k) about calibrated contrastive learning under label noise, repeated to fill the page with enough text for pagination."), at: 3) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pr-web-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try writePNG(to: dir.appendingPathComponent("0.png"))
+        d.blocks[0].image = "0.png"
+        let en = dir.appendingPathComponent("en.pdf")
+        let pages = try WebPDFRenderer.render(d, imagesDir: dir, to: en)
+        #expect(pages >= 2)
+        let enDoc = try #require(PDFDocument(url: en))
+        #expect(enDoc.pageCount == pages)
+        #expect(enDoc.string?.contains("Report X: Understand More") == true)
+        #expect(enDoc.string?.contains("Paragraph 39") == true)
+
+        let zh = dir.appendingPathComponent("zh.pdf")
+        try WebPDFRenderer.render(d, imagesDir: dir, translations: ["title": "报告 X：理解更多", "t\(1 + 40)": "引言"], to: zh)
+        let zhText = try #require(PDFDocument(url: zh)?.string)
+        #expect(zhText.contains("报告 X：理解更多"))
+        #expect(zhText.contains("引言"))
+    }
+
+    @Test("网页文章的翻译流程：双语对照 + 中文 PDF + 分段文件")
+    func pipeline() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pr-webpipe-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = PaperFiles(dir: dir)
+        try FileManager.default.createDirectory(at: files.webImagesDir, withIntermediateDirectories: true)
+        var d = try doc()
+        try writePNG(to: files.webImagesDir.appendingPathComponent("0.png"))
+        d.blocks[0].image = "0.png"
+        try d.save(to: files.webDocument)
+        try WebPDFRenderer.render(d, imagesDir: files.webImagesDir, to: files.originalPDF)
+
+        var cfg = PipelineConfig(typeset: TypesetOptions(fonts: CJKFontSet.detectDefault()))
+        cfg.useGlossary = false
+        let pipeline = TextModePipeline(files: files, ctx: PaperContext(title: d.title, authors: d.authors, abstract: "", categories: []),
+                                        config: cfg, makeTranslator: { _ in FakeUnitTranslator() }, progress: { _ in })
+        let outcome = try await pipeline.run()
+        #expect(outcome.total == 9 && outcome.failed == 0)
+        #expect(outcome.pdf != nil)
+        #expect(outcome.titleZh == "【译文】Report X: Understand More")
+        let zhText = try #require(PDFDocument(url: files.translatedPDF)?.string)
+        #expect(zhText.contains("【译文】We study robust learning"))
+        let bilingual = try String(contentsOf: files.bilingual, encoding: .utf8)
+        #expect(bilingual.contains("\"kind\":\"img\"") && bilingual.contains("\"kind\":\"video\"") && bilingual.contains("\"kind\":\"code\""))
+        #expect(bilingual.contains("\"kind\":\"ref\""))
+        #expect(FileManager.default.fileExists(atPath: files.segments.path))
+    }
+}

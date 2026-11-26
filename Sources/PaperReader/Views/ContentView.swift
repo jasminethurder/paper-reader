@@ -152,15 +152,13 @@ extension ContentView {
                 handled = true
                 _ = p.loadObject(ofClass: URL.self) { url, _ in
                     guard let url else { return }
-                    Task { @MainActor in
-                        if ArxivID.parse(url.absoluteString) != nil { model.addArxiv(url.absoluteString) } else { model.toast("无法识别的链接", error: true) }
-                    }
+                    Task { @MainActor in model.addLink(url.absoluteString) }
                 }
             } else if p.canLoadObject(ofClass: String.self) {
                 handled = true
                 _ = p.loadObject(ofClass: String.self) { s, _ in
                     guard let s else { return }
-                    Task { @MainActor in if ArxivID.parse(s) != nil { model.addArxiv(s) } }
+                    Task { @MainActor in if AppModel.canAddLink(s) { model.addLink(s) } }
                 }
             }
         }
@@ -221,13 +219,13 @@ struct WelcomeView: View {
             }
             HStack(spacing: 8) {
                 Image(systemName: "link").foregroundStyle(.secondary)
-                TextField("https://arxiv.org/abs/2610.39302", text: $input)
+                TextField("arXiv 链接、论文网页或 PDF 链接", text: $input)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .onSubmit(add)
                 Button("添加", action: add)
                     .buttonStyle(.borderedProminent)
-                    .disabled(ArxivID.parse(input) == nil)
+                    .disabled(!AppModel.canAddLink(input))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -252,8 +250,8 @@ struct WelcomeView: View {
     }
 
     private func add() {
-        guard ArxivID.parse(input) != nil else { return }
-        model.addArxiv(input)
+        guard AppModel.canAddLink(input) else { return }
+        model.addLink(input)
         input = ""
     }
 
@@ -366,7 +364,7 @@ struct DropOverlay: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("PDF：AI 识别标题作者，翻译为逐段双语", systemImage: "doc.richtext")
                     Label("LaTeX 工程（文件夹 / .zip / .tar.gz / .tex）：编译原文并翻译成保留版式的中文 PDF", systemImage: "chevron.left.forwardslash.chevron.right")
-                    Label("arXiv 链接：自动下载", systemImage: "link")
+                    Label("arXiv 链接：自动下载；其它网页（技术报告、博客）：提取正文后翻译", systemImage: "link")
                 }
                 .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)

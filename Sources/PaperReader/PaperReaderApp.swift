@@ -64,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             for u in urls {
                 if u.isFileURL { model?.importFiles([u]) }
-                else if ArxivID.parse(u.absoluteString) != nil { model?.addArxiv(u.absoluteString) }
+                else if AppModel.canAddLink(u.absoluteString) { model?.addLink(u.absoluteString) }
             }
         }
     }
@@ -85,8 +85,9 @@ struct AppCommands: Commands {
                 model.showAddSheet = true
             }
             .keyboardShortcut("n", modifiers: .command)
-            Button("从剪贴板添加 arXiv 论文") {
-                if let s = NSPasteboard.general.string(forType: .string) { model.addArxiv(s) }
+            Button("从剪贴板添加链接") {
+                if let s = NSPasteboard.general.string(forType: .string), AppModel.canAddLink(s) { model.addLink(s) }
+                else { model.toast("剪贴板里没有可添加的链接", error: true) }
             }
             .keyboardShortcut("v", modifiers: [.command, .shift])
             Button("导入本地文件…") { importPDFPanel(model) }

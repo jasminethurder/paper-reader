@@ -30,6 +30,11 @@ public struct PaperFiles: Sendable {
     public var compileLog: URL { logsDir.appendingPathComponent("compile.log") }
     public var translateLog: URL { logsDir.appendingPathComponent("translate.log") }
     public func annotations(for doc: String) -> URL { dir.appendingPathComponent("annotations.\(doc).json") }
+    /// 网页导入：提取出的文章、网页快照、下载的图片
+    public var webDir: URL { dir.appendingPathComponent("web", isDirectory: true) }
+    public var webDocument: URL { webDir.appendingPathComponent("page.json") }
+    public var webHTML: URL { webDir.appendingPathComponent("page.html") }
+    public var webImagesDir: URL { webDir.appendingPathComponent("images", isDirectory: true) }
 }
 
 public enum LibraryError: LocalizedError {

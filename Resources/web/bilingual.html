@@ -99,6 +99,11 @@
   blockquote { margin: 0.6em 0; padding: 0.3em 1em; border-left: 3px solid var(--border); color: var(--fg-soft); }
   .badge { display: inline-block; font-size: 10.5px; padding: 1px 6px; border-radius: 6px; background: var(--code-bg); color: var(--fg-faint); margin-bottom: 4px; }
   .plain .zh, .plain .en { white-space: pre-wrap; }
+  .plain h2, .plain h3, .plain h4 { white-space: normal; }
+  .plain ul.pli { margin: 0.2em 0; padding-left: 1.3em; }
+  .plain .subtitle { color: var(--fg-soft); font-size: 1.05em; }
+  .media { color: var(--fg-soft); font-size: 0.9em; text-align: center; margin: 6px 0; }
+  .refline { color: var(--fg-soft); font-size: 0.85em; margin: 2px 0; }
   .flash { animation: flash 1.6s ease; }
   @keyframes flash { 0%, 30% { background: rgba(255,216,77,0.45); } 100% { background: transparent; } }
   .empty { text-align: center; color: var(--fg-faint); margin-top: 30vh; }
@@ -162,13 +167,45 @@
   }
 
   // ---------- 渲染 ----------
+  // 纯文本（无 LaTeX）模式下按块类型排版：网页报告的标题、列表、引用、图注
+  function P(src, kind) {
+    const s = escapeHtml(src || "");
+    switch (kind) {
+      case "h2": return "<h2>" + s + "</h2>";
+      case "h3": return "<h3>" + s + "</h3>";
+      case "h4": return "<h4>" + s + "</h4>";
+      case "li": return '<ul class="pli"><li>' + s + "</li></ul>";
+      case "quote": return "<blockquote>" + s + "</blockquote>";
+      case "caption": return '<p class="caption">' + s + "</p>";
+      case "subtitle": return '<p class="subtitle">' + s + "</p>";
+      default: return "<p>" + s + "</p>";
+    }
+  }
+  function RAW(b) {
+    const s = escapeHtml(b.en || "");
+    const link = (label) => '<a href="' + s + '">' + label + "</a>";
+    switch (b.kind) {
+      case "img": return '<figure><img class="fig" alt="" src="pr://file' + encodeURI(b.en) + '"></figure>';
+      case "video": return '<p class="media">▶︎ 视频：' + link("在浏览器中观看") + "</p>";
+      case "link": return '<p class="media">交互式图表：' + link("在浏览器中打开") + "</p>";
+      case "code": return '<pre class="code">' + s + "</pre>";
+      case "ref": return '<p class="refline">' + s + "</p>";
+      default: return "<p>" + s + "</p>";
+    }
+  }
   function renderBlock(b, i, opts) {
     const div = document.createElement("div");
     const key = blockKey(b, i);
     div.dataset.idx = i;
     div.dataset.key = key;
     const plain = payload.plain;
-    const R = (src, lang) => plain ? "<p>" + escapeHtml(src || "") + "</p>" : LatexHTML.render(src || "", Object.assign({}, opts, { lang, headNums: b.headNums || [] }));
+    const R = (src, lang) => plain ? P(src, b.kind) : LatexHTML.render(src || "", Object.assign({}, opts, { lang, headNums: b.headNums || [] }));
+    // 网页导入的文章：图片、视频、交互图表、代码等不翻译的块
+    if (plain && b.t === "raw") {
+      div.className = "blk raw";
+      div.innerHTML = '<div class="rawc v-zh v-en-too">' + RAW(b) + "</div>";
+      return div;
+    }
     if (b.t === "title") {
       div.className = "blk titleblk";
       div.innerHTML = '<div class="zh">' + R(b.zh || b.en, "zh") + '</div><div class="en">' + R(b.en, "en") + "</div>";

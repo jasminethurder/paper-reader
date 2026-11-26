@@ -19,6 +19,9 @@ struct InfoView: View {
                         Text(p.authors.joined(separator: ", ")).font(.system(size: 11.5)).foregroundStyle(.secondary).textSelection(.enabled)
                         HStack(spacing: 6) {
                             if let a = p.arxiv { Chip(text: "arXiv:\(a.versioned)", color: Palette.accent) }
+                            if p.origin == .web, let s = p.sourceURL, let host = URL(string: s)?.host {
+                                Chip(text: host.replacingOccurrences(of: "www.", with: ""), color: Palette.accent, symbol: "globe")
+                            }
                             if let d = p.published { Chip(text: d.shortString) }
                             ForEach(p.categories.prefix(4), id: \.self) { Chip(text: $0) }
                         }
@@ -140,6 +143,10 @@ struct InfoView: View {
                             Button { copyToPasteboard(model.bibtex(for: p)); model.toast("已复制 BibTeX") } label: { Label("复制 BibTeX", systemImage: "quote.opening") }
                             if let a = p.arxiv {
                                 Button { NSWorkspace.shared.open(a.absURL) } label: { Label("arXiv 页面", systemImage: "safari") }
+                            }
+                            if let s = p.sourceURL, let u = URL(string: s) {
+                                Button { NSWorkspace.shared.open(u) } label: { Label("原网页", systemImage: "safari") }
+                                    .help(s)
                             }
                         }
                         HStack {

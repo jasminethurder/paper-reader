@@ -342,6 +342,9 @@ struct PaperContextMenu: View {
             if let a = p.arxiv {
                 Button("复制 arXiv 链接") { copyToPasteboard(a.absURL.absoluteString) }
                 Button("在浏览器中打开") { NSWorkspace.shared.open(a.absURL) }
+            } else if let s = p.sourceURL, let u = URL(string: s) {
+                Button("复制网页链接") { copyToPasteboard(s) }
+                Button("在浏览器中打开") { NSWorkspace.shared.open(u) }
             }
             Button("在 Finder 中显示") { model.revealInFinder(p.id) }
         }

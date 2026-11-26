@@ -580,7 +580,8 @@ struct PaperDetailView: View {
     // MARK: 对照模式的段落对齐
 
     func alignmentKey(_ p: Paper) -> String {
-        mode == .sideBySide && p.translation.hasPDF && p.hasSource ? "\(stamps.originalToken)|\(stamps.translatedToken)" : ""
+        // LaTeX 翻译和网页导入的论文都有分段文件，可以按段落对齐
+        mode == .sideBySide && p.translation.hasPDF ? "\(stamps.originalToken)|\(stamps.translatedToken)" : ""
     }
 
     func computeAlignment(_ p: Paper) async {
@@ -732,7 +733,8 @@ struct TranslationStatusView: View {
                     if let e = p.translation.error {
                         Text(e).font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460).textSelection(.enabled)
                     }
-                    Text(p.hasSource ? "将翻译 LaTeX 源码并重新编译，保留原论文的版式、公式和图表。" : "这篇论文没有 LaTeX 源码，将生成逐段双语对照。")
+                    Text(p.hasSource ? "将翻译 LaTeX 源码并重新编译，保留原论文的版式、公式和图表。"
+                         : (p.sourceKind == .webPage ? "网页导入的文章：按网页结构逐段翻译，生成同样版式的中文 PDF 与逐段双语对照。" : "这篇论文没有 LaTeX 源码，将生成逐段双语对照。"))
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                     HStack {
                         Button {

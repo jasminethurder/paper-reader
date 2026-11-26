@@ -1112,7 +1112,7 @@ final class AppModel {
     }
 
     /// 导入完成后按设置自动翻译 / 总结
-    private func autoProcess(_ pid: String) {
+    func autoProcess(_ pid: String) {
         if settings.autoTranslate && codexState.isReady { translate(pid) }
         if settings.autoSummarize && codexState.isReady {
             switch settings.autoSummaryKind {

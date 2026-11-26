@@ -18,6 +18,7 @@ public enum SourceKind: String, Codable, Sendable {
     case tarball      // gzip 压缩的 tar 包（最常见）
     case singleTex    // 单个 gzip 压缩的 tex 文件
     case pdfOnly      // 作者只提交了 PDF
+    case webPage      // 网页导入的文章（web/page.json）
     case unavailable
 }
 

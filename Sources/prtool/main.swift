@@ -107,7 +107,19 @@ case "build", "translate":
         print(String(format: "[%3.0f%%] %@ %d/%d 失败 %d", p.fraction * 100, p.stage, p.done, p.total, p.failed))
     })
     let t0 = Date()
-    let outcome = try await pipeline.run()
+    // 网页导入的文章走纯文本流水线（按网页结构翻译、排版中文 PDF）
+    let outcome: PipelineOutcome
+    if FileManager.default.fileExists(atPath: files.webDocument.path) {
+        var tcfg = cfg
+        tcfg.useGlossary = false
+        let text = TextModePipeline(files: files, ctx: context, config: tcfg, makeTranslator: { glossary in
+            if fake { return FakeUnitTranslator() }
+            return CodexUnitTranslator(baseInstructions: Prompts.plainTranslationBase(context, glossary: glossary), model: cfg.model, effort: cfg.effort)
+        }, progress: { p in print(String(format: "[%3.0f%%] %@ %d/%d", p.fraction * 100, p.stage, p.done, p.total)) })
+        outcome = try await text.run()
+    } else {
+        outcome = try await pipeline.run()
+    }
     print("\n结果：PDF=\(outcome.pdf?.path ?? "无") 引擎=\(outcome.engine?.rawValue ?? "-") 单元=\(outcome.total) 失败=\(outcome.failed) 回退=\(outcome.reverted) 耗时=\(Int(Date().timeIntervalSince(t0)))s")
     if let t = outcome.titleZh { print("中文标题：\(t)") }
     if let a = outcome.abstractZh { print("中文摘要：\(a.prefix(300))") }

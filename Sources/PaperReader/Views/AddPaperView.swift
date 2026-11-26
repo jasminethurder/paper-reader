@@ -55,7 +55,7 @@ struct AddPaperView: View {
                     Button("添加") { add(input) }
                         .keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent)
-                        .disabled(ArxivID.parse(input) == nil)
+                        .disabled(!AppModel.canAddLink(input))
                 }
             }
             .controlSize(.small)
@@ -71,7 +71,7 @@ struct AddPaperView: View {
 
     var linkTab: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("粘贴 arXiv 链接或编号").font(.headline)
+            Text("粘贴 arXiv 链接、论文网页或 PDF 链接").font(.headline)
             HStack {
                 Image(systemName: "link").foregroundStyle(.secondary)
                 TextField("例如 https://arxiv.org/abs/2610.39302 或 2610.39302", text: $input)
@@ -83,7 +83,7 @@ struct AddPaperView: View {
             .padding(10)
             .background(.background, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator, lineWidth: 0.5))
-            Text("支持 arxiv.org 的 abs / pdf / html 链接、alphaxiv、Hugging Face Papers 链接，以及 arXiv:xxxx 形式。")
+            Text("支持 arxiv.org 的 abs / pdf / html 链接、alphaxiv、Hugging Face Papers 链接、arXiv:xxxx 形式；其它网页（技术报告、博客）会提取正文，排成 PDF 后翻译；PDF 链接直接导入。")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
 
             Group {
@@ -104,6 +104,14 @@ struct AddPaperView: View {
                     .card()
                 } else if let e = previewError {
                     Label(e, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.system(size: 12))
+                } else if !isArxivInput, let url = WebURL.normalize(input) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("将作为网页导入", systemImage: "globe").font(.system(size: 13, weight: .semibold))
+                        Text(url.absoluteString).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+                        Text("会提取网页正文（标题、作者、章节、图片、视频链接），排成原文 PDF；翻译后生成同样版式的中文 PDF 与逐段双语对照。如果链接是 PDF，或网页提供了论文 PDF / arXiv 版本，会直接用论文本身。")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    .card()
                 }
             }
             Spacer(minLength: 0)
@@ -208,10 +216,17 @@ struct AddPaperView: View {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// 输入的是 arXiv 链接或编号（其它网址按网页导入）
+    var isArxivInput: Bool {
+        let s = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isHTTP = s.lowercased().hasPrefix("http://") || s.lowercased().hasPrefix("https://")
+        return ArxivID.looksLikeArxiv(s) || (!isHTTP && ArxivID.parse(s) != nil)
+    }
+
     func loadPreview() {
         preview = nil
         previewError = nil
-        guard let id = ArxivID.parse(input) else { return }
+        guard isArxivInput, let id = ArxivID.parse(input) else { return }
         loadingPreview = true
         let current = input
         Task {
@@ -242,8 +257,8 @@ struct AddPaperView: View {
     }
 
     func add(_ s: String) {
-        guard ArxivID.parse(s) != nil else { return }
-        model.addArxiv(s, collection: collection)
+        guard AppModel.canAddLink(s) else { return }
+        model.addLink(s, collection: collection)
         if tab == 0 { dismiss() } else { model.toast("已添加，正在后台下载") }
     }
 }

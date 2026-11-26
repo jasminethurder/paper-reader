@@ -67,6 +67,8 @@ public struct TranslationInfo: Codable, Hashable, Sendable {
 
 public enum PaperOrigin: String, Codable, Sendable {
     case arxiv, local
+    /// 从网页导入（技术报告、博客等）
+    case web
 }
 
 public struct Paper: Codable, Identifiable, Hashable, Sendable {
@@ -106,6 +108,8 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
     public var summaryUpdatedAt: Date?
     public var tldr: String?
     public var note: String?   // 列表中显示的简短备注
+    /// 网页导入的论文：原网页地址
+    public var sourceURL: String?
 
     public init(id: String, origin: PaperOrigin, title: String) {
         self.id = id
@@ -144,7 +148,7 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, origin, arxivId, arxivVersion, title, titleZh, authors, abstract, abstractZh, categories, primaryCategory
         case published, updated, comment, journalRef, doi, addedAt, lastOpenedAt, collections, tags, starred, status, rating
-        case lastPage, readingPosition, bilingualAnchor, readProgress, sourceKind, translation, summaryStatus, summaryUpdatedAt, tldr, note
+        case lastPage, readingPosition, bilingualAnchor, readProgress, sourceKind, translation, summaryStatus, summaryUpdatedAt, tldr, note, sourceURL
     }
 
     // 宽松解码：缺失字段使用默认值，保证不同版本之间的兼容
@@ -183,6 +187,7 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
         summaryUpdatedAt = try? c.decode(Date.self, forKey: .summaryUpdatedAt)
         tldr = try? c.decode(String.self, forKey: .tldr)
         note = try? c.decode(String.self, forKey: .note)
+        sourceURL = try? c.decode(String.self, forKey: .sourceURL)
     }
 
     /// 用于搜索的小写文本
@@ -192,6 +197,7 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
         parts.append(arxivId ?? "")
         parts.append(tldr ?? "")
         parts.append(note ?? "")
+        parts.append(sourceURL ?? "")
         parts.append(contentsOf: authors)
         parts.append(contentsOf: tags)
         parts.append(contentsOf: categories)
