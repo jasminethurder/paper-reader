@@ -94,15 +94,28 @@ public actor CodexService {
         return r?.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// 正在启动中的 app-server（并发调用共享同一次启动，避免启动多个进程）
+    private var starting: Task<(CodexAppServer, String), Error>?
+
     func ensureServer() async throws -> CodexAppServer {
         if let s = server, s.isRunning { return s }
+        if let t = starting { return try await t.value.0 }
+        let t = Task { try await self.launchServer() }
+        starting = t
+        defer { starting = nil }
+        let (s, path) = try await t.value
+        if let old = server, old !== s { old.stop() }
+        server = s
+        codexPath = path
+        return s
+    }
+
+    private func launchServer() async throws -> (CodexAppServer, String) {
         await ShellEnvironment.shared.load()
         guard let path = locate() else { throw CodexError.notInstalled }
         let s = CodexAppServer(executable: path)
         try await s.start()
-        server = s
-        codexPath = path
-        return s
+        return (s, path)
     }
 
     public func shutdown() {
@@ -199,7 +212,8 @@ public actor CodexService {
                 // 配置项不被当前 Codex 版本支持时降级重试
                 lastError = CodexError.rpc(msg)
                 let lower = msg.lowercased()
-                let configRelated = ["config", "feature", "unknown", "invalid", "parse", "override", "mcp", "field"].contains { lower.contains($0) }
+                // 只认明确与配置项相关的错误；像 “invalid model” 这类错误不应让整个会话永久降级
+                let configRelated = ["config", "feature", "override", "mcp_server", "unknown field", "unknown variant", "parse"].contains { lower.contains($0) }
                 if configRelated && leanLevel < 2 { leanLevel += 1; continue }
                 throw lastError!
             }
@@ -213,8 +227,11 @@ public actor CodexService {
     }
 
     /// 执行一个回合，流式返回
+    /// - timeout: 整个回合的最长时间
+    /// - idleTimeout: 超过这么久没有收到该回合的任何事件就判定为卡住（0 表示不检查）
     public func runTurn(threadId: String, text: String, model: String? = nil, effort: String? = nil,
                         reasoningSummary: String? = nil, outputSchema: [String: Any]? = nil, timeout: TimeInterval = 900,
+                        idleTimeout: TimeInterval = 0,
                         onEvent: (@Sendable (CodexStreamEvent) -> Void)? = nil) async throws -> CodexTurnResult {
         let s = try await ensureServer()
         let collector = TurnCollector(threadId: threadId, onEvent: onEvent)
@@ -231,11 +248,26 @@ public actor CodexService {
         if let outputSchema { p["outputSchema"] = outputSchema }
 
         return try await withTaskCancellationHandler {
-            let r = try await s.request("turn/start", p, timeout: 120)
+            // turn/start 不随任务取消而放弃：服务端可能已经开始生成，必须拿到回合 ID 才能中断它
+            let r = try await s.request("turn/start", p, timeout: 120, cancellable: false)
             if let obj = r as? [String: Any], let turn = obj["turn"] as? [String: Any], let tid = turn["id"] as? String {
                 collector.setTurnId(tid)
             }
-            return try await collector.wait(timeout: timeout)
+            if Task.isCancelled {
+                if let tid = collector.turnId { s.notifyInterrupt(threadId: threadId, turnId: tid) }
+                throw CancellationError()
+            }
+            do {
+                return try await collector.wait(timeout: timeout, idleTimeout: idleTimeout)
+            } catch let e as CodexError {
+                // 超时 / 卡住：通知服务端停止，否则它会继续生成、消耗额度
+                switch e {
+                case .timeout, .stalled:
+                    if let tid = collector.turnId { s.notifyInterrupt(threadId: threadId, turnId: tid) }
+                default: break
+                }
+                throw e
+            }
         } onCancel: {
             collector.cancel()
             if let tid = collector.turnId {
@@ -246,11 +278,13 @@ public actor CodexService {
 
     /// 一次性问答：新建临时线程 → 执行一个回合 → 释放线程
     public func complete(_ prompt: String, options: CodexThreadOptions, effort: String?, outputSchema: [String: Any]? = nil,
-                         timeout: TimeInterval = 900, onEvent: (@Sendable (CodexStreamEvent) -> Void)? = nil) async throws -> CodexTurnResult {
+                         timeout: TimeInterval = 900, idleTimeout: TimeInterval = 0,
+                         onEvent: (@Sendable (CodexStreamEvent) -> Void)? = nil) async throws -> CodexTurnResult {
         let tid = try await startThread(options)
         defer { Task { await self.releaseThread(tid) } }
         return try await runTurn(threadId: tid, text: prompt, model: options.model, effort: effort,
-                                 reasoningSummary: options.reasoningSummary, outputSchema: outputSchema, timeout: timeout, onEvent: onEvent)
+                                 reasoningSummary: options.reasoningSummary, outputSchema: outputSchema, timeout: timeout,
+                                 idleTimeout: idleTimeout, onEvent: onEvent)
     }
 
     public func interrupt(threadId: String, turnId: String) async {
@@ -281,10 +315,16 @@ final class TurnCollector: @unchecked Sendable {
     private var lastError: String?
     private var inputTokens = 0
     private var outputTokens = 0
+    /// 最近一次收到本回合事件的时间（用于检测卡住）
+    private var lastActivity = ProcessInfo.processInfo.systemUptime
 
     init(threadId: String, onEvent: (@Sendable (CodexStreamEvent) -> Void)?) {
         self.threadId = threadId
         self.onEvent = onEvent
+    }
+
+    private func touch() {
+        lock.lock(); lastActivity = ProcessInfo.processInfo.systemUptime; lock.unlock()
     }
 
     var turnId: String? { lock.lock(); defer { lock.unlock() }; return _turnId }
@@ -303,23 +343,25 @@ final class TurnCollector: @unchecked Sendable {
             return
         }
         guard (params["threadId"] as? String) == threadId else { return }
+        touch()
         switch method {
         case "item/agentMessage/delta":
             guard let itemId = params["itemId"] as? String, let delta = params["delta"] as? String else { return }
             lock.lock()
             if itemText[itemId] == nil { itemOrder.append(itemId); itemText[itemId] = "" }
             itemText[itemId]! += delta
-            let text = combinedText()
+            // 没有订阅者时不必每个增量都拼接全文
+            let text = onEvent == nil ? nil : combinedText()
             lock.unlock()
-            onEvent?(.text(text))
+            if let text { onEvent?(.text(text)) }
         case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
             guard let itemId = params["itemId"] as? String, let delta = params["delta"] as? String else { return }
             lock.lock()
             if reasoning[itemId] == nil { reasoningOrder.append(itemId); reasoning[itemId] = "" }
             reasoning[itemId]! += delta
-            let r = reasoningOrder.compactMap { reasoning[$0] }.joined(separator: "\n\n")
+            let r = onEvent == nil ? nil : reasoningOrder.compactMap { reasoning[$0] }.joined(separator: "\n\n")
             lock.unlock()
-            onEvent?(.reasoning(r))
+            if let r { onEvent?(.reasoning(r)) }
         case "item/started":
             if let item = params["item"] as? [String: Any], let type = item["type"] as? String {
                 if type == "webSearch" { onEvent?(.status("正在联网搜索…")) }
@@ -376,8 +418,9 @@ final class TurnCollector: @unchecked Sendable {
         c?.resume(with: r)
     }
 
-    func wait(timeout: TimeInterval) async throws -> CodexTurnResult {
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<CodexTurnResult, Error>) in
+    func wait(timeout: TimeInterval, idleTimeout: TimeInterval = 0) async throws -> CodexTurnResult {
+        touch()
+        return try await withCheckedThrowingContinuation { (c: CheckedContinuation<CodexTurnResult, Error>) in
             lock.lock()
             if let f = finished { lock.unlock(); c.resume(with: f); return }
             continuation = c
@@ -386,6 +429,25 @@ final class TurnCollector: @unchecked Sendable {
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
                     self?.finish(.failure(CodexError.timeout))
                 }
+            }
+            if idleTimeout > 0 { scheduleIdleCheck(idleTimeout) }
+        }
+    }
+
+    /// 定期检查是否长时间没有输出
+    private func scheduleIdleCheck(_ idle: TimeInterval) {
+        let interval = min(15, max(2, idle / 4))
+        DispatchQueue.global().asyncAfter(deadline: .now() + interval) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let done = self.finished != nil
+            let silent = ProcessInfo.processInfo.systemUptime - self.lastActivity
+            self.lock.unlock()
+            if done { return }
+            if silent >= idle {
+                self.finish(.failure(CodexError.stalled(Int(idle))))
+            } else {
+                self.scheduleIdleCheck(idle)
             }
         }
     }

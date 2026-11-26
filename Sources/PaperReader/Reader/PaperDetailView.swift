@@ -66,6 +66,35 @@ final class SelectionAssist {
     }
 }
 
+/// 阅读区用到的文件状态。只在文件变化时读取一次磁盘，而不是每次界面刷新都去 stat 文件
+struct PaperFileStamps: Equatable {
+    var originalExists = false
+    var translatedExists = false
+    var bilingualExists = false
+    /// 文件身份 + 大小 + 修改时间 + 补充材料，变化时重新加载 PDF
+    var originalToken = ""
+    var translatedToken = ""
+
+    static func read(_ files: PaperFiles, supplements: [URL]) -> PaperFileStamps {
+        let fm = FileManager.default
+        let supplementsToken = supplements.map(\.lastPathComponent).joined(separator: "/")
+        func token(_ url: URL) -> String {
+            let a = try? fm.attributesOfItem(atPath: url.path)
+            let number = (a?[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+            let size = (a?[.size] as? NSNumber)?.uint64Value ?? 0
+            let modified = (a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            return "\(number)/\(size)/\(modified)/\(supplementsToken)"
+        }
+        var s = PaperFileStamps()
+        s.originalExists = fm.fileExists(atPath: files.originalPDF.path)
+        s.translatedExists = fm.fileExists(atPath: files.translatedPDF.path)
+        s.bilingualExists = fm.fileExists(atPath: files.bilingual.path)
+        if s.originalExists { s.originalToken = token(files.originalPDF) }
+        if s.translatedExists { s.translatedToken = token(files.translatedPDF) }
+        return s
+    }
+}
+
 struct PaperDetailView: View {
     @Environment(AppModel.self) private var model
     let paperId: String
@@ -84,6 +113,8 @@ struct PaperDetailView: View {
     @State private var lastFocused: String = "original"
     @State private var bilingualJump: BilingualJump?
     @State private var initialized = false
+    @State private var stamps = PaperFileStamps()
+    @FocusState private var searchFocused: Bool
 
     var paper: Paper? { model.paper(paperId) }
     var files: PaperFiles { model.files(paperId) }
@@ -102,19 +133,26 @@ struct PaperDetailView: View {
                 .navigationTitle(paper.displayTitle)
                 .onAppear {
                     supplementaryPDFs = files.supplementaryPDFs
+                    refreshStamps()
                     setup(paper)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .paperFilesChanged)) { n in
                     if (n.object as? String) == paperId {
                         fileToken = UUID().uuidString
-                        if mode == .original, paper.translation.hasPDF, model.settings.defaultReadingMode == .translated { withAnimation { mode = .translated } }
+                        refreshStamps()
+                        if mode == .original, paper.translation.hasPDF, model.settings.defaultReadingMode == .translated { mode = .translated }
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .paperSupplementsChanged)) { notification in
                     guard (notification.object as? String) == paperId else { return }
                     supplementaryPDFs = files.supplementaryPDFs
+                    refreshStamps()
                     if mode == .bilingual || (mode == .translated && !paper.translation.hasPDF) { mode = .original }
                 }
+                // 兜底：下载 / 翻译任务结束、译文状态变化时重新检查文件
+                .onChange(of: model.isRunning(paperId, .download)) { refreshStamps() }
+                .onChange(of: paper.translation.hasPDF) { refreshStamps() }
+                .onChange(of: paper.translation.hasBilingual) { refreshStamps() }
                 .onDisappear { saveProgress() }
         }
     }
@@ -127,26 +165,26 @@ struct PaperDetailView: View {
             Group {
                 switch mode {
                 case .original:
-                    if FileManager.default.fileExists(atPath: files.originalPDF.path) {
-                        pdfPane(doc: "original", url: files.originalPDF, ctl: originalCtl, paper: p)
+                    if stamps.originalExists {
+                        pdfPane(doc: "original", url: files.originalPDF, token: stamps.originalToken, ctl: originalCtl, paper: p)
                     } else {
                         TranslationStatusView(paperId: paperId, mode: $mode)
                     }
                 case .translated:
-                    if p.translation.hasPDF && FileManager.default.fileExists(atPath: files.translatedPDF.path) {
-                        pdfPane(doc: "translated", url: files.translatedPDF, ctl: translatedCtl, paper: p)
+                    if p.translation.hasPDF && stamps.translatedExists {
+                        pdfPane(doc: "translated", url: files.translatedPDF, token: stamps.translatedToken, ctl: translatedCtl, paper: p)
                     } else {
                         TranslationStatusView(paperId: paperId, mode: $mode)
                     }
                 case .sideBySide:
-                    if p.translation.hasPDF {
+                    if p.translation.hasPDF && stamps.originalExists && stamps.translatedExists {
                         let syncScroll = model.settings.syncScroll
                         HSplitView {
-                            pdfPane(doc: "original", url: files.originalPDF, ctl: originalCtl, paper: p,
+                            pdfPane(doc: "original", url: files.originalPDF, token: stamps.originalToken, ctl: originalCtl, paper: p,
                                     scrollPeer: syncScroll ? translatedCtl : nil)
                                 .frame(minWidth: 280)
                                 .splitGrip(.trailing, width: 8)
-                            pdfPane(doc: "translated", url: files.translatedPDF, ctl: translatedCtl, paper: p,
+                            pdfPane(doc: "translated", url: files.translatedPDF, token: stamps.translatedToken, ctl: translatedCtl, paper: p,
                                     scrollPeer: syncScroll ? originalCtl : nil)
                                 .frame(minWidth: 280)
                                 .splitGrip(.leading, width: 5)
@@ -155,7 +193,7 @@ struct PaperDetailView: View {
                         TranslationStatusView(paperId: paperId, mode: $mode)
                     }
                 case .bilingual:
-                    if p.translation.hasBilingual && FileManager.default.fileExists(atPath: files.bilingual.path) {
+                    if p.translation.hasBilingual && stamps.bilingualExists {
                         BilingualView(paperId: paperId, token: fileToken, jump: bilingualJump,
                                       onAsk: { askAbout($0) },
                                       onTranslate: { handle(.translate, text: $0, page: 0) })
@@ -164,7 +202,6 @@ struct PaperDetailView: View {
                     }
                 }
             }
-            .transition(.opacity)
 
             if assist.visible {
                 SelectionAssistCard(assist: assist,
@@ -174,22 +211,26 @@ struct PaperDetailView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.snappy(duration: 0.25), value: mode)
+        // 切换阅读模式不做淡入淡出：两个 PDF 视图同时存在、叠加渲染会明显卡顿
         .animation(.snappy, value: assist.visible)
     }
 
-    func pdfPane(doc: String, url: URL, ctl: PDFController, paper: Paper, scrollPeer: PDFController? = nil) -> some View {
+    func refreshStamps() {
+        let new = PaperFileStamps.read(files, supplements: supplementaryPDFs)
+        if new != stamps { stamps = new }
+    }
+
+    func pdfPane(doc: String, url: URL, token: String, ctl: PDFController, paper: Paper, scrollPeer: PDFController? = nil) -> some View {
         let store = model.annotationStore(for: paperId, doc: doc)
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        let fileNumber = attributes?[.systemFileNumber] as? NSNumber
-        let size = attributes?[.size] as? NSNumber
-        let modified = attributes?[.modificationDate] as? Date
-        let supplementsToken = supplementaryPDFs.map(\.lastPathComponent).joined(separator: "/")
-        let reloadToken = "\(fileNumber?.uint64Value ?? 0)/\(size?.uint64Value ?? 0)/\(modified?.timeIntervalSince1970 ?? 0)/\(supplementsToken)"
-        return PDFKitView(url: url, reloadToken: reloadToken,
+        return PDFKitView(url: url, reloadToken: token,
                           controller: ctl, store: store, annotationRevision: store.revision,
                           initialPage: paper.lastPage[doc] ?? 0, dark: model.settings.pdfDarkMode,
                           scrollPeer: scrollPeer, supplementaryPDFs: supplementaryPDFs)
+            .overlay {
+                if ctl.isLoading && ctl.pageCount == 0 {
+                    ProgressView().controlSize(.small)
+                }
+            }
             .overlay(alignment: .bottomLeading) {
                 if ctl.pageCount > 0 {
                     Text("\(ctl.pageIndex + 1) / \(ctl.pageCount)")
@@ -249,17 +290,15 @@ struct PaperDetailView: View {
                     .keyboardShortcut("y", modifiers: [.command, .shift])
 
                 if showSearch {
-                    TextField("在 PDF 中查找", text: $searchText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 160)
-                        .onSubmit {
-                            if activeController.searchText == searchText { activeController.nextResult(1) } else { activeController.search(searchText) }
-                        }
-                } else {
-                    Button { showSearch = true } label: { Label("查找", systemImage: "magnifyingglass") }
-                        .keyboardShortcut("f", modifiers: .command)
-                        .help("在 PDF 中查找（⌘F）")
+                    searchBar
                 }
+                // 查找按钮一直存在，⌘F 随时可用（以前打开查找栏后按钮消失，⌘F 就失效了）
+                Button {
+                    showSearch = true
+                    searchFocused = true
+                } label: { Label("查找", systemImage: "magnifyingglass") }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .help("在 PDF 中查找（⌘F，⌘G 下一个，⇧⌘G 上一个，Esc 关闭）")
 
                 Menu {
                     Button("放大") { activeController.zoomIn() }.keyboardShortcut("+", modifiers: .command)
@@ -320,6 +359,52 @@ struct PaperDetailView: View {
             }
             .help(p.translation.status == .done ? "已翻译（点击查看，右侧箭头可重新翻译）" : "翻译为中文（⌘⇧T）")
         }
+    }
+
+    /// 查找栏：结果计数、上一个/下一个、Esc 关闭
+    @ViewBuilder
+    var searchBar: some View {
+        let ctl = activeController
+        HStack(spacing: 4) {
+            TextField("在 PDF 中查找", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 160)
+                .focused($searchFocused)
+                .onSubmit {
+                    if ctl.searchText == searchText && !ctl.searchResults.isEmpty { ctl.nextResult(1) } else { ctl.search(searchText) }
+                }
+                .onExitCommand { closeSearch() }
+            Group {
+                if ctl.searching && ctl.searchResults.isEmpty {
+                    ProgressView().controlSize(.mini)
+                } else if !ctl.searchText.isEmpty {
+                    Text(ctl.searchResults.isEmpty ? "无结果" : "\(ctl.searchIndex + 1)/\(ctl.searchResults.count)\(ctl.searching ? "+" : "")")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(minWidth: 44)
+            Button { ctl.nextResult(-1) } label: { Image(systemName: "chevron.up") }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .disabled(ctl.searchResults.isEmpty)
+                .help("上一个（⇧⌘G）")
+            Button { ctl.nextResult(1) } label: { Image(systemName: "chevron.down") }
+                .keyboardShortcut("g", modifiers: .command)
+                .disabled(ctl.searchResults.isEmpty)
+                .help("下一个（⌘G）")
+            Button { closeSearch() } label: { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("关闭查找（Esc）")
+        }
+    }
+
+    func closeSearch() {
+        originalCtl.clearSearch()
+        translatedCtl.clearSearch()
+        searchText = ""
+        showSearch = false
+        searchFocused = false
     }
 
     var activeController: PDFController {

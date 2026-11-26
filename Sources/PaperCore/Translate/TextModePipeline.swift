@@ -91,7 +91,7 @@ public final class TextModePipeline: @unchecked Sendable {
         var template = ""
         for (k, p) in paragraphs.enumerated() {
             let id = k + 1
-            units.append(TransUnit(id: id, kind: .paragraph, source: p, translation: nil, state: .pending, hash: String(p.hashValue)))
+            units.append(TransUnit(id: id, kind: .paragraph, source: p, translation: nil, state: .pending, hash: StableHash.hex(p)))
             template += Marker.unit(id) + "\n\n"
         }
         var doc = SegmentedDocument(mainName: "", template: template, placeholders: [:], units: units)
@@ -104,7 +104,11 @@ public final class TextModePipeline: @unchecked Sendable {
         var cfg = config
         cfg.plainText = true
         let pipeline = TranslationPipeline(files: files, ctx: ctx, config: cfg, makeTranslator: makeTranslator, progress: progress)
-        try await pipeline.translate(&doc, glossary: [], fractionRange: 0.05...0.97)
+        // 与 LaTeX 模式一样先提取术语表，保证全文译名统一
+        progress(PipelineProgress(stage: "提取术语表", fraction: 0.04))
+        let glossary = await pipeline.loadOrBuildGlossary(doc: doc)
+        try Task.checkCancellation()
+        try await pipeline.translate(&doc, glossary: glossary, fractionRange: 0.06...0.97)
         try pipeline.save(doc)
         // 导出双语 JSON（纯文本模式）
         let blocks = doc.units.map { BilingualExporter.Block(t: "u", id: $0.id, kind: "plain", en: $0.source, zh: $0.state == .done ? $0.translation : nil, state: $0.state.rawValue, key: "u\($0.id)") }

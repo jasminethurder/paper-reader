@@ -9,21 +9,24 @@ struct SidebarView: View {
 
     var body: some View {
         @Bindable var model = model
+        // 一次遍历算出所有数量（以前每一行各遍历一遍全部论文）
+        let counts = model.sidebarCounts()
+        let tags = counts.tag.keys.sorted()
         List(selection: $model.sidebar) {
             Section("文献库") {
-                row(.all, "全部论文", "books.vertical")
-                row(.recent, "最近阅读", "clock")
-                row(.starred, "收藏", "star")
-                row(.translated, "已翻译", "character.book.closed.zh")
+                row(.all, "全部论文", "books.vertical", counts)
+                row(.recent, "最近阅读", "clock", counts)
+                row(.starred, "收藏", "star", counts)
+                row(.translated, "已翻译", "character.book.closed.zh", counts)
             }
             Section("阅读状态") {
                 ForEach(ReadingStatus.allCases) { s in
-                    row(.status(s), s.label, s.symbol)
+                    row(.status(s), s.label, s.symbol, counts)
                 }
             }
             Section {
                 ForEach(model.index.collections.sorted { $0.order < $1.order }) { c in
-                    collectionRow(c)
+                    collectionRow(c, count: counts[.collection(c.id)])
                 }
                 .onMove { from, to in model.moveCollections(from: from, to: to) }
             } header: {
@@ -35,15 +38,15 @@ struct SidebarView: View {
                         .help("新建分类")
                 }
             }
-            if !model.allTags.isEmpty {
+            if !tags.isEmpty {
                 Section("标签") {
-                    ForEach(model.allTags, id: \.self) { t in
+                    ForEach(tags, id: \.self) { t in
                         Label {
                             Text(t)
                         } icon: {
                             Circle().fill(Palette.tagColor(t, custom: model.index.tagColors)).frame(width: 8, height: 8)
                         }
-                        .badge(model.count(for: .tag(t)))
+                        .badge(counts[.tag(t)])
                         .tag(SidebarItem.tag(t))
                         .contextMenu {
                             Button("重命名…") { renamingTag = t }
@@ -78,19 +81,19 @@ struct SidebarView: View {
         }
     }
 
-    func row(_ item: SidebarItem, _ title: String, _ symbol: String) -> some View {
+    func row(_ item: SidebarItem, _ title: String, _ symbol: String, _ counts: SidebarCounts) -> some View {
         Label(title, systemImage: symbol)
-            .badge(model.count(for: item))
+            .badge(counts[item])
             .tag(item)
     }
 
-    func collectionRow(_ c: PaperCollection) -> some View {
+    func collectionRow(_ c: PaperCollection, count: Int) -> some View {
         Label {
             Text(c.name)
         } icon: {
             Image(systemName: c.icon).foregroundStyle(Color(hex: c.colorHex))
         }
-        .badge(model.count(for: .collection(c.id)))
+        .badge(count)
         .tag(SidebarItem.collection(c.id))
         .contextMenu {
             Button("编辑…") { editing = c }

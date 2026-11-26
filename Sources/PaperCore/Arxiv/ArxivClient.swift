@@ -77,11 +77,14 @@ public enum ArxivClient {
     public static func sourceURL(_ id: ArxivID) -> URL { URL(string: "https://arxiv.org/e-print/\(id.versioned)")! }
 
     public static func downloadPDF(_ id: ArxivID, to dest: URL, progress: (@Sendable (Double) -> Void)? = nil) async throws {
-        _ = try await HTTPClient.shared.download(from: pdfURL(id), to: dest, progress: progress)
-        // 校验确实是 PDF
-        let head = try FileHandle(forReadingFrom: dest).read(upToCount: 5) ?? Data()
-        if !head.starts(with: Array("%PDF".utf8)) {
-            throw ArxivError.badResponse("下载的 PDF 文件无效")
+        // 先校验确实是 PDF，再替换目标文件（无效文件不会覆盖已有的 PDF）
+        _ = try await HTTPClient.shared.download(from: pdfURL(id), to: dest, progress: progress) { tmp in
+            let h = try FileHandle(forReadingFrom: tmp)
+            defer { try? h.close() }
+            let head = try h.read(upToCount: 5) ?? Data()
+            if !head.starts(with: Array("%PDF".utf8)) {
+                throw ArxivError.badResponse("下载的 PDF 文件无效")
+            }
         }
     }
 
@@ -99,8 +102,26 @@ public enum ArxivClient {
         return try await extractSource(raw, into: sourceDir)
     }
 
-    /// 根据文件头判断格式并解压
+    /// 根据文件头判断格式并解压。先解压到临时目录，成功后才替换原有的源码目录（失败不会丢掉旧源码）。
     public static func extractSource(_ file: URL, into sourceDir: URL) async throws -> SourceKind {
+        let fm = FileManager.default
+        let staging = sourceDir.deletingLastPathComponent().appendingPathComponent(".source-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? fm.removeItem(at: staging) }
+        let kind = try await extractSourceUnchecked(file, into: staging)
+        switch kind {
+        case .tarball, .singleTex:
+            if fm.fileExists(atPath: sourceDir.path) {
+                _ = try fm.replaceItemAt(sourceDir, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: sourceDir)
+            }
+        default:
+            break
+        }
+        return kind
+    }
+
+    static func extractSourceUnchecked(_ file: URL, into sourceDir: URL) async throws -> SourceKind {
         let fm = FileManager.default
         let head = (try? FileHandle(forReadingFrom: file).read(upToCount: 512)) ?? Data()
         let bytes = [UInt8](head)

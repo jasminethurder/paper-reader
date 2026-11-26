@@ -7,6 +7,8 @@ public enum CodexError: LocalizedError {
     case rpc(String)
     case turnFailed(String)
     case timeout
+    /// 超过一定时间没有任何输出（可能卡住）
+    case stalled(Int)
     case cancelled
 
     public var errorDescription: String? {
@@ -17,7 +19,30 @@ public enum CodexError: LocalizedError {
         case .rpc(let s): return "Codex 调用失败：\(s)"
         case .turnFailed(let s): return "Codex 回答失败：\(s)"
         case .timeout: return "Codex 响应超时"
+        case .stalled(let s): return "Codex 超过 \(s) 秒没有输出，已中止本次请求"
         case .cancelled: return "已取消"
+        }
+    }
+
+    /// 额度用尽、未登录等：重试没有意义
+    public var isQuotaOrAuth: Bool {
+        switch self {
+        case .notInstalled, .notLoggedIn: return true
+        case .rpc(let s), .turnFailed(let s):
+            let m = s.lowercased()
+            return m.contains("usage limit") || m.contains("quota") || m.contains("unauthorized") || m.contains("not logged in")
+                || m.contains("codex login") || m.contains("401")
+        default: return false
+        }
+    }
+
+    /// 速率限制：等一会儿再试
+    public var isRateLimited: Bool {
+        switch self {
+        case .rpc(let s), .turnFailed(let s):
+            let m = s.lowercased()
+            return m.contains("rate limit") || m.contains("too many requests") || m.contains("429")
+        default: return false
         }
     }
 }
@@ -144,27 +169,44 @@ public final class CodexAppServer: @unchecked Sendable {
         try? send(obj)
     }
 
-    /// 发送请求并等待响应
-    public func request(_ method: String, _ params: Any?, timeout: TimeInterval = 120) async throws -> Any {
+    /// 发送请求并等待响应。
+    /// - cancellable: 为 true 时任务取消会立即结束等待；像 turn/start 这种“服务端已经开始干活”的请求应传 false，
+    ///   等拿到回合 ID 后再发送中断，否则服务端会在后台继续生成、消耗额度。
+    public func request(_ method: String, _ params: Any?, timeout: TimeInterval = 120, cancellable: Bool = true) async throws -> Any {
         let id: Int = state.with { s in let i = s.nextId; s.nextId += 1; return i }
         var obj: JSON = ["id": id, "method": method]
         if let params { obj["params"] = params }
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any, Error>) in
-            let alive = state.with { s -> Bool in
-                guard s.running else { return false }
-                s.pending[id] = cont
-                return true
-            }
-            guard alive else { cont.resume(throwing: CodexError.serverExited("未运行")); return }
-            do { try send(obj) } catch {
-                if let c = state.with({ $0.pending.removeValue(forKey: id) }) { c.resume(throwing: error) }
-                return
-            }
-            if timeout > 0 {
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                    if let c = self?.state.with({ $0.pending.removeValue(forKey: id) }) { c.resume(throwing: CodexError.timeout) }
+        let message = obj
+        let wait: () async throws -> Any = {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any, Error>) in
+                let alive = self.state.with { s -> Bool in
+                    guard s.running else { return false }
+                    s.pending[id] = cont
+                    return true
+                }
+                guard alive else { cont.resume(throwing: CodexError.serverExited("未运行")); return }
+                // 进入前已被取消：onCancel 可能在登记之前就执行过了
+                if cancellable && Task.isCancelled {
+                    if let c = self.state.with({ $0.pending.removeValue(forKey: id) }) { c.resume(throwing: CancellationError()) }
+                    return
+                }
+                do { try self.send(message) } catch {
+                    if let c = self.state.with({ $0.pending.removeValue(forKey: id) }) { c.resume(throwing: error) }
+                    return
+                }
+                if timeout > 0 {
+                    let state = self.state
+                    DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                        if let c = state.with({ $0.pending.removeValue(forKey: id) }) { c.resume(throwing: CodexError.timeout) }
+                    }
                 }
             }
+        }
+        guard cancellable else { return try await wait() }
+        return try await withTaskCancellationHandler {
+            try await wait()
+        } onCancel: {
+            if let c = self.state.with({ $0.pending.removeValue(forKey: id) }) { c.resume(throwing: CancellationError()) }
         }
     }
 

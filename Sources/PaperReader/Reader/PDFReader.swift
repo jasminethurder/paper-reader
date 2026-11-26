@@ -36,9 +36,20 @@ final class PDFController {
     var searchResults: [PDFSelection] = []
     var searchIndex = 0
     var searchText = ""
+    /// 正在后台查找
+    var searching = false
+    /// 正在后台解析 PDF
+    var isLoading = false
     @ObservationIgnored var onAction: ((SelectionAction, String, Int) -> Void)?
     @ObservationIgnored var scrollPosition: PDFScrollPosition?
     @ObservationIgnored var lastReadingUse: TimeInterval = 0
+    /// 已解析的文档：切换阅读模式时 PDFView 会被重建，复用它就不用重新从磁盘解析
+    @ObservationIgnored var cachedDocument: (token: String, doc: PDFDocument)?
+    /// 我们加到文档上的标注（复用文档时据此移除旧的，避免重复）
+    @ObservationIgnored var cachedRendered: [String: [PDFAnnotation]] = [:]
+    @ObservationIgnored private var findObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var pendingMatches: [PDFSelection] = []
+    @ObservationIgnored private var flushScheduled = false
 
     func go(to page: Int, animated: Bool = false) {
         guard let v = view, let doc = v.document, page >= 0, page < doc.pageCount, let p = doc.page(at: page) else { return }
@@ -75,23 +86,75 @@ final class PDFController {
         return t.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    // MARK: 搜索
+    // MARK: 搜索（后台进行，结果逐步出现，长文档不会卡住界面）
 
     func search(_ text: String) {
         searchText = text
         guard let v = view, let doc = v.document else { return }
+        stopFind(doc)
+        searchResults = []
+        searchIndex = 0
+        v.highlightedSelections = nil
         let q = text.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else {
-            searchResults = []
-            v.highlightedSelections = nil
+        guard !q.isEmpty else { return }
+        searching = true
+        let nc = NotificationCenter.default
+        findObservers = [
+            nc.addObserver(forName: .PDFDocumentDidFindMatch, object: doc, queue: .main) { [weak self] n in
+                guard let sel = n.userInfo?["PDFDocumentFoundSelection"] as? PDFSelection else { return }
+                MainActor.assumeIsolated { self?.enqueueMatch(sel) }
+            },
+            nc.addObserver(forName: .PDFDocumentDidEndFind, object: doc, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.flushMatches()
+                    self?.searching = false
+                }
+            },
+        ]
+        doc.beginFindString(q, withOptions: [.caseInsensitive, .diacriticInsensitive])
+    }
+
+    func clearSearch() {
+        if let doc = view?.document { stopFind(doc) }
+        searchText = ""
+        searchResults = []
+        searchIndex = 0
+        searching = false
+        view?.highlightedSelections = nil
+    }
+
+    private func stopFind(_ doc: PDFDocument) {
+        if doc.isFinding { doc.cancelFindString() }
+        for o in findObservers { NotificationCenter.default.removeObserver(o) }
+        findObservers = []
+        pendingMatches = []
+    }
+
+    /// 匹配结果攒一小批再刷新高亮（逐条刷新在结果很多时会很慢）
+    private func enqueueMatch(_ sel: PDFSelection) {
+        sel.color = NSColor.systemYellow.withAlphaComponent(0.5)
+        pendingMatches.append(sel)
+        if searchResults.isEmpty && pendingMatches.count == 1 {
+            flushMatches()   // 第一个结果立即跳过去
             return
         }
-        let results = doc.findString(q, withOptions: [.caseInsensitive, .diacriticInsensitive])
-        for r in results { r.color = NSColor.systemYellow.withAlphaComponent(0.5) }
-        searchResults = results
-        searchIndex = 0
-        v.highlightedSelections = results
-        showSearchResult()
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.flushScheduled = false
+                self?.flushMatches()
+            }
+        }
+    }
+
+    private func flushMatches() {
+        guard !pendingMatches.isEmpty else { return }
+        let wasEmpty = searchResults.isEmpty
+        searchResults.append(contentsOf: pendingMatches)
+        pendingMatches = []
+        view?.highlightedSelections = searchResults
+        if wasEmpty { showSearchResult() }
     }
 
     func nextResult(_ delta: Int) {
@@ -258,16 +321,43 @@ struct PDFKitView: NSViewRepresentable {
             self.store = store
         }
 
+        /// 加载序号：文件在加载过程中又变了时，丢弃过期的结果
+        private var loadGeneration = 0
+
         func load(url: URL, token: String, initialPage: Int, supplements: [URL] = []) {
             loadedToken = token
-            guard let v = view else { return }
+            guard view != nil else { return }
             let position = controller.scrollPosition ?? PDFScrollPosition(page: initialPage, offset: 0)
+            // 同一个文件（例如切换阅读模式后回来）：直接复用已解析的文档
+            if let cached = controller.cachedDocument, cached.token == token {
+                install(cached.doc, position: position, reused: true)
+                return
+            }
             isLoading = true
-            let doc = supplements.isEmpty ? PDFDocument(url: url) :
-                (try? PaperPDF.document(at: url, appending: supplements)) ?? PDFDocument(url: url)
-            v.document = doc
-            rendered = [:]
+            controller.isLoading = true
+            loadGeneration += 1
+            let generation = loadGeneration
+            // 解析 PDF（尤其是合并补充材料）放到后台，不阻塞界面
+            Task.detached(priority: .userInitiated) {
+                let doc = supplements.isEmpty ? PDFDocument(url: url) :
+                    (try? PaperPDF.document(at: url, appending: supplements)) ?? PDFDocument(url: url)
+                let box = UncheckedBox(doc)
+                await MainActor.run { [weak self] in
+                    guard let self, self.loadGeneration == generation, self.loadedToken == token else { return }
+                    self.install(box.value, position: position, reused: false)
+                }
+            }
+        }
+
+        private func install(_ doc: PDFDocument?, position: PDFScrollPosition, reused: Bool) {
+            guard let v = view else { return }
+            isLoading = true
+            // 复用文档时，接管上一次加到它上面的标注，applyAnnotations 会先移除再重新添加
+            rendered = reused ? controller.cachedRendered : [:]
             lookup = [:]
+            for (id, anns) in rendered { for a in anns { lookup[ObjectIdentifier(a)] = id } }
+            v.document = doc
+            if let doc { controller.cachedDocument = (loadedToken, doc) } else { controller.cachedDocument = nil }
             let count = doc?.pageCount ?? 0
             controller.pageCount = count
             if count > 0 {
@@ -279,6 +369,7 @@ struct PDFKitView: NSViewRepresentable {
             }
             applyAnnotations()
             isLoading = false
+            controller.isLoading = false
             prepareViewport()
         }
 
@@ -467,6 +558,7 @@ struct PDFKitView: NSViewRepresentable {
                 }
                 rendered[item.id] = anns
             }
+            controller.cachedRendered = rendered
         }
 
         func addAnnotation(kind: AnnotationKind, colorHex: String) {
@@ -593,4 +685,10 @@ final class ClosureMenuItem: NSMenuItem {
     }
     required init(coder: NSCoder) { fatalError() }
     @objc private func run() { handler() }
+}
+
+/// 把非 Sendable 的值（例如 PDFDocument）从后台任务交给主线程
+struct UncheckedBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
 }

@@ -272,6 +272,35 @@ public struct PaperAnnotation: Codable, Identifiable, Hashable, Sendable {
         self.start = start
         self.end = end
     }
+
+    enum CodingKeys: String, CodingKey { case id, kind, page, rects, colorHex, text, note, createdAt, anchor, lang, start, end }
+
+    // 宽松解码：字段缺失或类型变化时使用默认值，避免一条坏数据让整个标注文件失效
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        kind = (try? c.decode(AnnotationKind.self, forKey: .kind)) ?? .highlight
+        page = (try? c.decode(Int.self, forKey: .page)) ?? 0
+        rects = (try? c.decode([AnnotationRect].self, forKey: .rects)) ?? []
+        colorHex = (try? c.decode(String.self, forKey: .colorHex)) ?? HighlightColor.yellow.hex
+        text = (try? c.decode(String.self, forKey: .text)) ?? ""
+        note = (try? c.decode(String.self, forKey: .note)) ?? ""
+        createdAt = (try? c.decode(Date.self, forKey: .createdAt)) ?? Date()
+        anchor = try? c.decode(String.self, forKey: .anchor)
+        lang = try? c.decode(String.self, forKey: .lang)
+        start = try? c.decode(Int.self, forKey: .start)
+        end = try? c.decode(Int.self, forKey: .end)
+    }
+
+    /// 解码标注文件：逐条容错。返回 nil 表示文件整体无法解析（应保留原文件，不要覆盖）
+    public static func decodeList(_ data: Data) -> [PaperAnnotation]? {
+        struct Failable: Decodable {
+            let value: PaperAnnotation?
+            init(from decoder: Decoder) throws { value = try? PaperAnnotation(from: decoder) }
+        }
+        guard let list = try? JSONDecoder.iso.decode([Failable].self, from: data) else { return nil }
+        return list.compactMap(\.value)
+    }
 }
 
 /// 精炼总结（结构化输出）

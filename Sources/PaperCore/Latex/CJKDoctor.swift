@@ -101,7 +101,8 @@ public enum CJKDoctor {
         let key = cacheKey(engine, fonts, toolchain)
         if useCache, let p = probeCache.with({ $0[key] }) { return p }
         var result = Probe(engine: engine, fonts: fonts)
-        let dir = AppPaths.supportDirectory.appendingPathComponent("cjk-probe/\(engine.rawValue)-\(abs(key.hashValue))", isDirectory: true)
+        // 用稳定哈希命名：hashValue 每次启动都不同，会让探测目录越积越多
+        let dir = AppPaths.supportDirectory.appendingPathComponent("cjk-probe/\(engine.rawValue)-\(StableHash.hex(key, bytes: 8))", isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.ensureDirectory(dir)
         let doc = "\\documentclass{article}\n\\usepackage[T1]{fontenc}\n\\begin{document}\n\(sampleBody)\\end{document}\n"

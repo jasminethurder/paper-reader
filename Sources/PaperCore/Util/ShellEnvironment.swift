@@ -6,48 +6,117 @@ import Foundation
 public final class ShellEnvironment: @unchecked Sendable {
     public static let shared = ShellEnvironment()
 
+    /// 子进程（Codex、TeX）使用的代理：继承 shell 环境 / 使用自定义代理 / 不用代理
+    public enum ChildProxy: Sendable, Equatable {
+        case inherit
+        case custom(ProxySetting)
+        case direct
+    }
+
     private let lock = NSLock()
+    /// 不含额外 PATH 与代理覆盖的基础环境
+    private var _base: [String: String]
+    private var _extra: [String] = []
+    private var _childProxy: ChildProxy = .inherit
+    /// 实际提供给子进程的环境（_base + 额外 PATH + 代理覆盖），在任何一项变化时重新计算
     private var _environment: [String: String]
     private var loaded = false
+    /// 正在进行的捕获（并发调用 load() 共享同一次，避免同时启动多个登录 shell）
+    private var loadingTask: Task<Void, Never>?
 
     /// 用户在设置中额外指定的 PATH 目录（优先级最高）
-    public var extraPathEntries: [String] = []
+    public var extraPathEntries: [String] { lock.lock(); defer { lock.unlock() }; return _extra }
 
     public var environment: [String: String] {
         lock.lock(); defer { lock.unlock() }
         return _environment
     }
 
+    /// 上次从登录 shell 捕获到的 PATH（只缓存 PATH，不缓存可能含密钥的其它变量），
+    /// 启动时先用它查找 codex / TeX，不必等登录 shell 启动完
+    private static var pathCacheURL: URL { AppPaths.supportDirectory.appendingPathComponent("shell-path.txt") }
+
     private init() {
-        _environment = ProcessInfo.processInfo.environment
-        _environment = Self.augment(_environment, extra: [])
+        var env = ProcessInfo.processInfo.environment
+        if let cached = try? String(contentsOf: Self.pathCacheURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           !cached.isEmpty {
+            env["PATH"] = cached
+        }
+        _base = env
+        _environment = Self.augment(env, extra: [])
     }
 
     public var isLoaded: Bool { lock.lock(); defer { lock.unlock() }; return loaded }
 
-    /// 捕获登录 shell 的环境（只执行一次，之后可调用 reload）
+    /// 捕获登录 shell 的环境（只执行一次，之后可用 force 重新捕获）
     public func load(force: Bool = false) async {
-        if isLoaded && !force { return }
+        guard let task = loadTask(force: force) else { return }
+        await task.value
+    }
+
+    /// 返回需要等待的捕获任务；已加载且不强制时返回 nil
+    private func loadTask(force: Bool) -> Task<Void, Never>? {
+        lock.lock(); defer { lock.unlock() }
+        if loaded && !force { return nil }
+        if let t = loadingTask, !force { return t }
+        let t = Task { await self.performLoad() }
+        loadingTask = t
+        return t
+    }
+
+    private func performLoad() async {
         let captured = await Self.captureLoginShellEnvironment()
         var env = ProcessInfo.processInfo.environment
         if let captured {
             for (k, v) in captured where !Self.ignoredKeys.contains(k) { env[k] = v }
         }
-        env = Self.augment(env, extra: extraPathEntries)
-        store(env)
+        finishLoad(env)
+        if captured != nil, let path = env["PATH"] {
+            try? path.write(to: Self.pathCacheURL, atomically: true, encoding: .utf8)
+        }
     }
 
-    private func store(_ env: [String: String]) {
-        lock.lock()
-        _environment = env
+    private func finishLoad(_ env: [String: String]) {
+        lock.lock(); defer { lock.unlock() }
+        _base = env
         loaded = true
+        loadingTask = nil
+        recomputeLocked()
+    }
+
+    /// 需持有 lock
+    private func recomputeLocked() {
+        var env = Self.augment(_base, extra: _extra)
+        let proxyKeys = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        switch _childProxy {
+        case .inherit:
+            break
+        case .direct:
+            for k in proxyKeys { env.removeValue(forKey: k) }
+        case .custom(let p):
+            let url = "\(p.scheme)://\(p.host):\(p.port)"
+            for k in proxyKeys { env[k] = url }
+            if env["NO_PROXY"] == nil && env["no_proxy"] == nil {
+                env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+                env["no_proxy"] = "localhost,127.0.0.1,::1"
+            }
+        }
+        _environment = env
+    }
+
+    /// 设置额外的 PATH 目录（替换之前设置的，不会残留旧目录）
+    public func setExtraPath(_ entries: [String]) {
+        lock.lock()
+        _extra = entries
+        recomputeLocked()
         lock.unlock()
     }
 
-    public func setExtraPath(_ entries: [String]) {
-        extraPathEntries = entries
+    /// 让 Codex、TeX 等子进程使用与下载相同的代理设置（重启 Codex 后生效）
+    public func setChildProxy(_ p: ChildProxy) {
         lock.lock()
-        _environment = Self.augment(_environment, extra: entries)
+        _childProxy = p
+        recomputeLocked()
         lock.unlock()
     }
 
@@ -72,7 +141,8 @@ public final class ShellEnvironment: @unchecked Sendable {
 
     /// 从环境变量中解析代理（HTTPS_PROXY / HTTP_PROXY / ALL_PROXY）
     public var proxyFromEnvironment: ProxySetting? {
-        let env = environment
+        // 读基础环境（不含自定义代理覆盖），否则“自动”模式会读到自己写进去的值
+        lock.lock(); let env = _base; lock.unlock()
         let keys = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
         for k in keys {
             if let v = env[k], let p = Self.parseProxy(v) { return p }

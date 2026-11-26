@@ -118,6 +118,8 @@ public enum ProcessRunner {
                     if once.trySet() { cont.resume(throwing: ProcessError.launchFailed("\(executable): \(error.localizedDescription)")) }
                     return
                 }
+                // 任务在进程启动前就已取消：onCancel 那时进程还没运行，什么也没做，这里补上终止
+                if Task.isCancelled { terminate(process) }
                 if let stdinData {
                     DispatchQueue.global().async {
                         try? inPipe.fileHandleForWriting.write(contentsOf: stdinData)

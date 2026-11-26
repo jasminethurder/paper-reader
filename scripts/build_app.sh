@@ -13,6 +13,15 @@ VERSION="1.0.0"
 OUT="$ROOT/build"
 APP="$OUT/$APP_NAME.app"
 
+# 只装了 Command Line Tools（没有 Xcode）时，macOS 27 SDK 里的 SwiftUI 需要 Xcode 自带的宏插件，
+# 这里自动改用 Command Line Tools 中较旧的 SDK（也可以自己设置 SDKROOT）
+CLT=/Library/Developer/CommandLineTools
+if [ -z "${SDKROOT:-}" ] && [ "$(xcode-select -p 2>/dev/null)" = "$CLT" ] \
+   && [ ! -e "$CLT/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]; then
+  for sdk in $(ls -d "$CLT"/SDKs/MacOSX2[0-6]*.sdk 2>/dev/null | sort -V -r); do export SDKROOT="$sdk"; break; done
+  [ -n "${SDKROOT:-}" ] && echo "▶︎ 未安装 Xcode，使用 $(basename "$SDKROOT")"
+fi
+
 echo "▶︎ 编译（release）…"
 if [ "$MODE" = "universal" ]; then
   swift build -c release --product PaperReader --triple arm64-apple-macosx14.0

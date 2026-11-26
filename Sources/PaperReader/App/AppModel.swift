@@ -43,14 +43,89 @@ enum JobKind: String, CaseIterable {
     }
 }
 
-struct JobState: Identifiable, Equatable {
-    var id: String { "\(paperId)/\(kind.rawValue)" }
-    var paperId: String
-    var kind: JobKind
+/// 一个后台任务的状态。用引用类型并单独观察：进度变化只会刷新显示这个任务的视图，
+/// 不会让整个论文列表重新计算（以前每次进度上报都会重绘所有行）。
+@Observable
+@MainActor
+final class JobState: Identifiable {
+    nonisolated var id: String { "\(paperId)/\(kind.rawValue)" }
+    nonisolated let paperId: String
+    nonisolated let kind: JobKind
     var stage: String
     var progress: Double     // <0 表示不确定
     var detail: String?
-    var startedAt = Date()
+    let startedAt = Date()
+
+    init(paperId: String, kind: JobKind, stage: String, progress: Double) {
+        self.paperId = paperId
+        self.kind = kind
+        self.stage = stage
+        self.progress = progress
+    }
+}
+
+/// 侧边栏各项的数量（一次遍历算出全部，代替每项各遍历一次）
+struct SidebarCounts {
+    var all = 0, recent = 0, starred = 0, translated = 0
+    var status: [ReadingStatus: Int] = [:]
+    var collection: [String: Int] = [:]
+    var tag: [String: Int] = [:]
+
+    subscript(_ item: SidebarItem) -> Int {
+        switch item {
+        case .all: return all
+        case .recent: return recent
+        case .starred: return starred
+        case .translated: return translated
+        case .status(let s): return status[s] ?? 0
+        case .collection(let c): return collection[c] ?? 0
+        case .tag(let t): return tag[t] ?? 0
+        }
+    }
+}
+
+/// 合并高频的进度上报，最多每 0.12 秒刷新一次界面（最后一次总会送达）
+final class JobUpdateCoalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: (String, Double, String?)?
+    private var scheduled = false
+    private let apply: @MainActor (String, Double, String?) -> Void
+
+    init(apply: @escaping @MainActor (String, Double, String?) -> Void) { self.apply = apply }
+
+    func push(_ stage: String, _ progress: Double, _ detail: String?) {
+        lock.lock()
+        pending = (stage, progress, detail)
+        if scheduled { lock.unlock(); return }
+        scheduled = true
+        lock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [self] in
+            lock.lock()
+            let v = pending
+            pending = nil
+            scheduled = false
+            lock.unlock()
+            guard let v else { return }
+            MainActor.assumeIsolated { apply(v.0, v.1, v.2) }
+        }
+    }
+}
+
+/// 并行下载 PDF 与源码时合并两路进度
+final class DownloadProgressMixer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pdf = 0.0
+    private var source = 0.0
+    private let report: @Sendable (Double) -> Void
+    init(report: @escaping @Sendable (Double) -> Void) { self.report = report }
+    func update(pdf f: Double? = nil, source g: Double? = nil) {
+        lock.lock()
+        if let f, f >= 0 { pdf = f }
+        if let g, g >= 0 { source = g }
+        let total = 0.05 + 0.9 * (0.6 * pdf + 0.4 * source)
+        lock.unlock()
+        report(total)
+    }
 }
 
 struct Toast: Identifiable, Equatable {
@@ -87,14 +162,30 @@ final class AppModel {
         }
     }
     private(set) var store: LibraryStore
-    var papers: [Paper] = []
+    var papers: [Paper] = [] {
+        didSet { rebuildPaperIndex() }
+    }
     var index = LibraryIndex()
 
-    var sidebar: SidebarItem? = .all
+    var sidebar: SidebarItem? = .all {
+        didSet { if sidebar != oldValue { refreezeOpenedOrder() } }
+    }
     var selection: Set<String> = []
     var searchText = ""
-    var sort: PaperSort = .added
+    var sort: PaperSort = .added {
+        didSet { if sort != oldValue { refreezeOpenedOrder() } }
+    }
 
+    /// id → papers 中的下标（paper(id) 由 O(n) 变为 O(1)）
+    @ObservationIgnored private var paperIndex: [String: Int] = [:]
+    /// 搜索用的小写文本缓存（论文未变时直接复用）
+    @ObservationIgnored private var blobCache: [String: (Paper, String)] = [:]
+    /// “最近阅读”排序时冻结的顺序：点开一篇论文不会让它立刻跳到列表顶部
+    @ObservationIgnored private var frozenOpenedOrder: [String: Int]?
+    /// 点开时暂不改为“在读”，离开这篇论文时再改（否则在“待读”列表里一点就消失）
+    @ObservationIgnored private var pendingReadingPromotion: Set<String> = []
+
+    /// 只有任务开始/结束时才变化；进度在各自的 JobState 里更新
     var jobs: [String: JobState] = [:]
     @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
 
@@ -119,12 +210,22 @@ final class AppModel {
     var liveSummary: [String: String] = [:]
     @ObservationIgnored private var chatSessions: [String: ChatSession] = [:]
     @ObservationIgnored private var annotationStores: [String: AnnotationStore] = [:]
+    @ObservationIgnored private var writeFailObserver: NSObjectProtocol?
+    @ObservationIgnored private var lastWriteError: (String, Date)?
 
     init() {
         let s = AppSettings.load()
         settings = s
         store = LibraryStore(root: s.libraryURL)
         ShellEnvironment.shared.setExtraPath(Self.parsePaths(s.extraPath))
+        // 文献库写入失败（磁盘满、权限、iCloud 冲突等）以前会被静默忽略，现在提示用户
+        LibraryStore.setWriteErrorHandler { message in
+            Task { @MainActor in NotificationCenter.default.post(name: .libraryWriteFailed, object: message) }
+        }
+        writeFailObserver = NotificationCenter.default.addObserver(forName: .libraryWriteFailed, object: nil, queue: .main) { [weak self] n in
+            guard let message = n.object as? String else { return }
+            MainActor.assumeIsolated { self?.reportWriteError(message) }
+        }
         // 文献库在后台加载：访问受保护文件夹时 macOS 可能弹窗授权，不能阻塞界面
         Task {
             await reloadLibrary()
@@ -139,14 +240,28 @@ final class AppModel {
     // MARK: 启动
 
     func bootstrap() async {
-        await ShellEnvironment.shared.load()
+        // 自定义代理 / 直连不依赖 shell 环境，先配置好，保证 Codex 进程启动时就用上
+        HTTPClient.shared.configure(mode: settings.proxyMode, custom: settings.customProxy)
+        await CodexService.shared.setPathOverride(settings.codexPath)
+        // 登录 shell 环境在后台捕获；TeX 检测和 Codex 版本检查先用上次缓存的 PATH，不必等它
+        // （Codex 进程本身会等环境捕获完成后再启动）
+        async let envLoaded: Void = ShellEnvironment.shared.load()
+        toolchain = TeXToolchain.detect()
+        await refreshCodex()
+        await envLoaded
         ShellEnvironment.shared.setExtraPath(Self.parsePaths(settings.extraPath))
+        // “自动”模式要读终端里的 HTTPS_PROXY，环境捕获完成后再配置一次
         HTTPClient.shared.configure(mode: settings.proxyMode, custom: settings.customProxy)
         toolchain = TeXToolchain.detect()
-        await CodexService.shared.setPathOverride(settings.codexPath)
-        await refreshCodex()
         // 后台检查中文排版环境（有 TeX 时）
         if toolchain.hasAny { await runCJKCheck(force: false) }
+    }
+
+    /// 同样的写入错误 10 秒内只提示一次
+    private func reportWriteError(_ message: String) {
+        if let (last, at) = lastWriteError, last == message, Date().timeIntervalSince(at) < 10 { return }
+        lastWriteError = (message, Date())
+        toast(message, error: true)
     }
 
     func runCJKCheck(force: Bool) async {
@@ -192,6 +307,8 @@ final class AppModel {
         }
         if settings.proxyMode != old.proxyMode || settings.customProxy != old.customProxy {
             HTTPClient.shared.configure(mode: settings.proxyMode, custom: settings.customProxy)
+            // Codex 进程要重启才能用上新代理；有任务在进行时不打断，下次启动时生效
+            if jobs.isEmpty { Task { await CodexService.shared.shutdown() } }
         }
         if settings.extraPath != old.extraPath {
             ShellEnvironment.shared.setExtraPath(Self.parsePaths(settings.extraPath))
@@ -210,14 +327,27 @@ final class AppModel {
     func reloadLibrary() async {
         libraryLoaded = false
         let store = self.store
-        let (loaded, idx) = await Task.detached(priority: .userInitiated) { () -> ([Paper], LibraryIndex) in
+        let result = await Task.detached(priority: .userInitiated) { () -> LibraryLoadResult in
             store.prepare()
-            return (store.loadAllPapers(), store.loadIndex())
+            return store.loadLibrary()
         }.value
         guard store === self.store else { return }
-        papers = loaded
-        index = idx
+        papers = result.papers
+        index = result.index
         libraryLoaded = true
+        refreezeOpenedOrder()
+        if !result.recovered.isEmpty {
+            toast("\(result.recovered.count) 篇论文的信息文件已损坏，已从备份恢复")
+        }
+        if !result.unreadable.isEmpty {
+            toast("\(result.unreadable.count) 篇论文的信息文件无法读取（已保留原文件）：\(result.unreadable.prefix(3).joined(separator: "、"))", error: true)
+        }
+        if result.indexCorrupted {
+            toast("分类信息文件 library.json 已损坏，已改名保留为 library.json.corrupt-*", error: true)
+        }
+        if result.pendingDownload > 0 {
+            toast("\(result.pendingDownload) 篇论文仍在从 iCloud 下载，稍后重新打开文献库即可看到")
+        }
         // 调试：启动时自动选中某篇论文（PR_DEBUG_SELECT=<论文 ID>）
         if let sel = ProcessInfo.processInfo.environment["PR_DEBUG_SELECT"], papers.contains(where: { $0.id == sel }) {
             selection = [sel]
@@ -233,7 +363,35 @@ final class AppModel {
 
     func paper(_ id: String?) -> Paper? {
         guard let id else { return nil }
+        // 访问 papers 以便 SwiftUI 观察到变化
+        if let i = paperIndex[id], i < papers.count, papers[i].id == id { return papers[i] }
         return papers.first { $0.id == id }
+    }
+
+    private func rebuildPaperIndex() {
+        var idx: [String: Int] = [:]
+        idx.reserveCapacity(papers.count)
+        for (i, p) in papers.enumerated() { idx[p.id] = i }
+        paperIndex = idx
+        if blobCache.count > papers.count * 2 { blobCache = [:] }
+    }
+
+    private func searchBlob(_ p: Paper) -> String {
+        if let (cached, blob) = blobCache[p.id], cached == p { return blob }
+        let blob = p.searchBlob
+        blobCache[p.id] = (p, blob)
+        return blob
+    }
+
+    /// 当前排序是否为“最近阅读”
+    private var sortsByOpened: Bool { (sidebar ?? .all) == .recent || sort == .opened }
+
+    private func refreezeOpenedOrder() {
+        guard sortsByOpened else { frozenOpenedOrder = nil; return }
+        let ordered = papers.sorted { ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast) }
+        var map: [String: Int] = [:]
+        for (i, p) in ordered.enumerated() { map[p.id] = i }
+        frozenOpenedOrder = map
     }
 
     var selectedPaper: Paper? {
@@ -243,7 +401,10 @@ final class AppModel {
     func files(_ id: String) -> PaperFiles { store.files(for: id) }
 
     func update(_ id: String, save: Bool = true, _ body: (inout Paper) -> Void) {
-        guard let i = papers.firstIndex(where: { $0.id == id }) else { return }
+        let i: Int
+        if let k = paperIndex[id], k < papers.count, papers[k].id == id { i = k }
+        else if let k = papers.firstIndex(where: { $0.id == id }) { i = k }
+        else { return }
         var p = papers[i]
         body(&p)
         if p != papers[i] {
@@ -267,15 +428,21 @@ final class AppModel {
         if !q.isEmpty {
             let terms = q.split(separator: " ").map(String.init)
             list = list.filter { p in
-                let blob = p.searchBlob
+                let blob = searchBlob(p)
                 return terms.allSatisfy { blob.contains($0) }
             }
         }
-        switch (sidebar ?? .all) == .recent ? .opened : sort {
+        switch sortsByOpened ? .opened : sort {
         case .added: list.sort { $0.addedAt > $1.addedAt }
         case .published: list.sort { ($0.published ?? .distantPast) > ($1.published ?? .distantPast) }
         case .title: list.sort { $0.displayTitle.localizedCompare($1.displayTitle) == .orderedAscending }
-        case .opened: list.sort { ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast) }
+        case .opened:
+            if let frozen = frozenOpenedOrder {
+                // 新加入的（不在冻结顺序里）排最前，其余保持进入列表时的顺序
+                list.sort { (frozen[$0.id] ?? -1, $0.id) < (frozen[$1.id] ?? -1, $1.id) }
+            } else {
+                list.sort { ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast) }
+            }
         }
         return list
     }
@@ -284,23 +451,39 @@ final class AppModel {
         Array(Set(papers.flatMap(\.tags))).sorted()
     }
 
-    func count(for item: SidebarItem) -> Int {
-        switch item {
-        case .all: return papers.count
-        case .recent: return papers.filter { $0.lastOpenedAt != nil }.count
-        case .starred: return papers.filter(\.starred).count
-        case .translated: return papers.filter { $0.translation.status == .done }.count
-        case .status(let s): return papers.filter { $0.status == s }.count
-        case .collection(let c): return papers.filter { $0.collections.contains(c) }.count
-        case .tag(let t): return papers.filter { $0.tags.contains(t) }.count
+    /// 一次遍历算出侧边栏所有数量
+    func sidebarCounts() -> SidebarCounts {
+        var c = SidebarCounts()
+        c.all = papers.count
+        for p in papers {
+            if p.lastOpenedAt != nil { c.recent += 1 }
+            if p.starred { c.starred += 1 }
+            if p.translation.status == .done { c.translated += 1 }
+            c.status[p.status, default: 0] += 1
+            for col in p.collections { c.collection[col, default: 0] += 1 }
+            for t in p.tags { c.tag[t, default: 0] += 1 }
         }
+        return c
     }
 
+    func count(for item: SidebarItem) -> Int { sidebarCounts()[item] }
+
+    /// 选中一篇论文时调用：记录打开时间（“最近阅读”列表顺序保持冻结，不会跳动）
     func markOpened(_ id: String) {
-        update(id) { p in
-            p.lastOpenedAt = Date()
-            if p.status == .unread { p.status = .reading }
-        }
+        guard let p = paper(id) else { return }
+        if p.status == .unread { pendingReadingPromotion.insert(id) }
+        update(id) { $0.lastOpenedAt = Date() }
+    }
+
+    /// 离开一篇论文时调用：把“待读”改为“在读”
+    func commitOpened(_ id: String) {
+        guard pendingReadingPromotion.remove(id) != nil else { return }
+        update(id) { p in if p.status == .unread { p.status = .reading } }
+    }
+
+    /// 退出前提交所有待改的阅读状态
+    func commitAllOpened() {
+        for id in pendingReadingPromotion { commitOpened(id) }
     }
 
     // MARK: 分类与标签
@@ -432,20 +615,24 @@ final class AppModel {
     // MARK: 任务
 
     func job(_ id: String, _ kind: JobKind) -> JobState? { jobs["\(id)/\(kind.rawValue)"] }
-    func isRunning(_ id: String, _ kind: JobKind) -> Bool { tasks["\(id)/\(kind.rawValue)"] != nil }
+    /// 读 jobs（被观察），而不是 tasks（不被观察），这样视图能在任务开始/结束时刷新
+    func isRunning(_ id: String, _ kind: JobKind) -> Bool { jobs["\(id)/\(kind.rawValue)"] != nil }
     var activeJobs: [JobState] { jobs.values.sorted { $0.startedAt < $1.startedAt } }
 
     func runJob(_ id: String, _ kind: JobKind, _ body: @escaping @MainActor (JobReporter) async throws -> Void) {
         let key = "\(id)/\(kind.rawValue)"
         guard tasks[key] == nil else { return }
-        jobs[key] = JobState(paperId: id, kind: kind, stage: "准备中…", progress: -1)
-        let reporter = JobReporter { [weak self] stage, progress, detail in
-            Task { @MainActor in
-                guard let self, self.jobs[key] != nil else { return }
-                self.jobs[key]?.stage = stage
-                self.jobs[key]?.progress = progress
-                self.jobs[key]?.detail = detail
-            }
+        let state = JobState(paperId: id, kind: kind, stage: "准备中…", progress: -1)
+        jobs[key] = state
+        // 只修改这个 JobState 对象，不写回 jobs 字典，避免触发整个列表刷新
+        let coalescer = JobUpdateCoalescer { [weak state] stage, progress, detail in
+            guard let state else { return }
+            if state.stage != stage { state.stage = stage }
+            if state.progress != progress { state.progress = progress }
+            if state.detail != detail { state.detail = detail }
+        }
+        let reporter = JobReporter { stage, progress, detail in
+            coalescer.push(stage, progress, detail)
         }
         tasks[key] = Task { [weak self] in
             do {
@@ -501,8 +688,13 @@ final class AppModel {
         let files = files(pid)
         runJob(pid, .download) { [weak self] rep in
             guard let self else { return }
-            rep.report("获取论文信息", 0.02, nil)
-            let meta = try await ArxivClient.fetchMetadata(aid)
+            rep.report("获取论文信息并下载", 0.02, nil)
+            // 元数据、PDF、LaTeX 源码三者互不依赖，同时进行（以前是一个接一个）
+            let mixer = DownloadProgressMixer { f in rep.report("下载 PDF 与 LaTeX 源码", f, nil) }
+            async let metaTask = ArxivClient.fetchMetadata(aid)
+            async let pdfTask: Void = ArxivClient.downloadPDF(aid, to: files.originalPDF) { f in mixer.update(pdf: f) }
+            async let sourceTask = ArxivClient.downloadSource(aid, into: files.sourceDir, workDir: files.dir) { f in mixer.update(source: f) }
+            let meta = try await metaTask
             self.update(pid) { p in
                 p.title = meta.title
                 p.authors = meta.authors
@@ -516,14 +708,10 @@ final class AppModel {
                 p.doi = meta.doi
                 p.arxivVersion = meta.id.version
             }
-            rep.report("下载 PDF", 0.05, nil)
-            try await ArxivClient.downloadPDF(meta.id, to: files.originalPDF) { f in
-                rep.report("下载 PDF", f < 0 ? -1 : 0.05 + 0.55 * f, nil)
-            }
-            rep.report("下载 LaTeX 源码", 0.6, nil)
-            let kind = try await ArxivClient.downloadSource(meta.id, into: files.sourceDir, workDir: files.dir) { f in
-                rep.report("下载 LaTeX 源码", f < 0 ? -1 : 0.6 + 0.35 * f, nil)
-            }
+            try await pdfTask
+            // PDF 一到就通知阅读区，不必等源码下载完
+            NotificationCenter.default.post(name: .paperFilesChanged, object: pid)
+            let kind = try await sourceTask
             self.update(pid) { $0.sourceKind = kind }
             rep.report("获取引用信息", 0.97, nil)
             if let bib = try? await ArxivClient.fetchBibTeX(meta.id) {
@@ -994,6 +1182,8 @@ final class AppModel {
 extension Notification.Name {
     static let paperFilesChanged = Notification.Name("PaperReader.paperFilesChanged")
     static let paperSupplementsChanged = Notification.Name("PaperReader.paperSupplementsChanged")
+    /// object 为错误信息（String）
+    static let libraryWriteFailed = Notification.Name("PaperReader.libraryWriteFailed")
 }
 
 /// 简单节流器（线程安全）

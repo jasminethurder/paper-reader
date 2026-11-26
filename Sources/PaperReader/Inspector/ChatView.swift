@@ -8,6 +8,8 @@ struct ChatView: View {
     @Binding var quote: String?
     @State private var input = ""
     @State private var web = LazyWeb(page: "chat.html")
+    /// 上次完整推送给网页的消息数；流式输出时只推送最后一条
+    @State private var pushedCount = -1
     @FocusState private var focused: Bool
 
     var session: ChatSession { model.chatSession(for: paperId) }
@@ -31,9 +33,9 @@ struct ChatView: View {
             push(scroll: true)
             focused = true
         }
-        .onChange(of: s.revision) { push(scroll: false) }
-        .onChange(of: s.streamingReasoning) { push(scroll: false) }
-        .onChange(of: s.statusText) { push(scroll: false) }
+        .onChange(of: s.revision) { pushIncremental() }
+        .onChange(of: s.streamingReasoning) { pushIncremental() }
+        .onChange(of: s.statusText) { pushIncremental() }
         .onChange(of: quote) { if quote != nil { focused = true } }
     }
 
@@ -232,16 +234,30 @@ struct ChatView: View {
         }
     }
 
+    func messageDict(_ m: ChatMessage) -> [String: Any] {
+        var d: [String: Any] = ["id": m.id, "role": m.role.rawValue, "text": m.text, "failed": m.failed]
+        if let q = m.quote { d["quote"] = q }
+        if let mid = m.model { d["model"] = model.models.first { $0.id == mid }?.displayName ?? mid }
+        if let e = m.effort { d["effortLabel"] = "思考" + EffortLabel.label(e) }
+        return d
+    }
+
     func push(scroll: Bool) {
         let s = session
-        let msgs: [[String: Any]] = s.messages.map { m in
-            var d: [String: Any] = ["id": m.id, "role": m.role.rawValue, "text": m.text, "failed": m.failed]
-            if let q = m.quote { d["quote"] = q }
-            if let mid = m.model { d["model"] = model.models.first { $0.id == mid }?.displayName ?? mid }
-            if let e = m.effort { d["effortLabel"] = "思考" + EffortLabel.label(e) }
-            return d
-        }
-        let state: [String: Any] = ["messages": msgs, "responding": s.isResponding, "status": s.statusText, "reasoning": s.streamingReasoning, "scrollToBottom": scroll]
+        pushedCount = s.messages.count
+        let state: [String: Any] = ["messages": s.messages.map(messageDict), "responding": s.isResponding, "status": s.statusText,
+                                    "reasoning": s.streamingReasoning, "scrollToBottom": scroll]
         web.controller.invoke("render", state)
+    }
+
+    /// 流式输出时只把正在生成的最后一条消息发给网页（以前每次都序列化整段对话）
+    func pushIncremental() {
+        let s = session
+        guard s.isResponding, s.messages.count == pushedCount, let last = s.messages.last else {
+            push(scroll: false)
+            return
+        }
+        let status: [String: Any] = ["responding": true, "status": s.statusText, "reasoning": s.streamingReasoning]
+        web.controller.invoke("updateLast", messageDict(last), status)
     }
 }

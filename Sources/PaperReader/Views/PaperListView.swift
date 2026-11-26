@@ -55,7 +55,9 @@ struct PaperListView: View {
         .onDeleteCommand { model.requestDelete(model.selection) }
         .splitGrip(.leading, width: 4)
         .splitGrip(.trailing, width: 7)
-        .onChange(of: model.selection) { _, new in
+        .onChange(of: model.selection) { old, new in
+            // 离开的论文：此时才把“待读”改成“在读”（避免在“待读”列表里一点就消失）
+            for id in old where !new.contains(id) { model.commitOpened(id) }
             if new.count == 1, let id = new.first { model.markOpened(id) }
         }
     }

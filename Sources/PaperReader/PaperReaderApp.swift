@@ -34,6 +34,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            model?.commitAllOpened()
+            // 等待排队中的写入完成，避免退出时丢失最后的修改
+            model?.store.flush()
+        }
         CodexAppServer.terminateAll()
     }
 

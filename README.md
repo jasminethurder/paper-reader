@@ -9,7 +9,15 @@ macOS 原生（SwiftUI + PDFKit）论文阅读器：粘贴 arXiv 链接 → 自�
 ./scripts/build_app.sh universal  # 同时支持 Apple Silicon 与 Intel
 ```
 
-需要 Xcode Command Line Tools（Swift 5.10+），macOS 14 及以上。
+需要 Xcode Command Line Tools（Swift 5.10+），macOS 14 及以上。只装了 Command Line Tools 时，脚本会自动改用其中较旧的 macOS SDK（macOS 27 SDK 的 SwiftUI 需要 Xcode 自带的宏插件）。
+
+## 测试
+
+```bash
+# 只装了 Command Line Tools 时需要指定 SDK 与 Swift Testing 插件路径；装了 Xcode 直接 swift test 即可
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift test \
+  -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+```
 
 ## 在其它 Mac 上使用
 

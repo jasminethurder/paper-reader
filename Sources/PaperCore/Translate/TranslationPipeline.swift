@@ -3,6 +3,39 @@ import Foundation
 /// 翻译器抽象：输入若干片段，返回模型的原始输出（按片段 id）
 public protocol UnitTranslator: Sendable {
     func translate(_ items: [(id: Int, source: String)], retryNote: String?) async throws -> [Int: String]
+    /// 流式版本：onPartial 会在输出过程中多次调用，每次给出“目前已完整输出的全部片段”。
+    /// 用于实时进度，以及请求中途失败时保留已完成的部分。
+    func translate(_ items: [(id: Int, source: String)], retryNote: String?,
+                   onPartial: (@Sendable ([Int: String]) -> Void)?) async throws -> [Int: String]
+}
+
+public extension UnitTranslator {
+    func translate(_ items: [(id: Int, source: String)], retryNote: String?,
+                   onPartial: (@Sendable ([Int: String]) -> Void)?) async throws -> [Int: String] {
+        try await translate(items, retryNote: retryNote)
+    }
+}
+
+/// 从流式文本中找出已经完整输出的 <seg> 片段（只在出现新的 </seg> 时才解析）
+final class SegmentStreamWatcher: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reported = 0
+    private let onPartial: @Sendable ([Int: String]) -> Void
+    init(onPartial: @escaping @Sendable ([Int: String]) -> Void) { self.onPartial = onPartial }
+
+    func update(_ text: String) {
+        var closes = 0
+        var range = text.startIndex..<text.endIndex
+        while let r = text.range(of: "</seg>", range: range) {
+            closes += 1
+            range = r.upperBound..<text.endIndex
+        }
+        lock.lock()
+        guard closes > reported else { lock.unlock(); return }
+        reported = closes
+        lock.unlock()
+        onPartial(Prompts.parseSegments(text))
+    }
 }
 
 /// 通过 Codex 翻译
@@ -10,16 +43,28 @@ public struct CodexUnitTranslator: UnitTranslator {
     public var baseInstructions: String
     public var model: String?
     public var effort: String?
+    /// 超过这么久没有任何输出就判定为卡住（翻译用低思考强度，正常情况下几秒内就会开始输出）
+    public var idleTimeout: TimeInterval = 240
     public init(baseInstructions: String, model: String?, effort: String?) {
         self.baseInstructions = baseInstructions
         self.model = model
         self.effort = effort
     }
     public func translate(_ items: [(id: Int, source: String)], retryNote: String?) async throws -> [Int: String] {
+        try await translate(items, retryNote: retryNote, onPartial: nil)
+    }
+    public func translate(_ items: [(id: Int, source: String)], retryNote: String?,
+                          onPartial: (@Sendable ([Int: String]) -> Void)?) async throws -> [Int: String] {
         var opts = CodexThreadOptions(model: model, baseInstructions: baseInstructions, lean: true)
         opts.reasoningSummary = "none"
         let prompt = Prompts.translationBatch(items, retryNote: retryNote)
-        let r = try await CodexService.shared.complete(prompt, options: opts, effort: effort, timeout: 1200)
+        var onEvent: (@Sendable (CodexStreamEvent) -> Void)? = nil
+        if let onPartial {
+            let watcher = SegmentStreamWatcher(onPartial: onPartial)
+            onEvent = { ev in if case .text(let t) = ev { watcher.update(t) } }
+        }
+        let r = try await CodexService.shared.complete(prompt, options: opts, effort: effort, timeout: 1200,
+                                                       idleTimeout: idleTimeout, onEvent: onEvent)
         return Prompts.parseSegments(r.text)
     }
 }
@@ -89,7 +134,10 @@ public final class TranslationPipeline: @unchecked Sendable {
     public var config: PipelineConfig
     let makeTranslator: @Sendable ([GlossaryEntry]) -> UnitTranslator
     let progress: @Sendable (PipelineProgress) -> Void
-    private var logLines: [String] = []
+    /// 日志可能被并行的原文编译检查与翻译同时写入
+    private let logLock = NSLock()
+    private var logStarted = false
+    private static let logDateFormatter = ISO8601DateFormatter()
     private let store: LibraryStore?
     /// 实际使用的排版设置（中文字体可能因检查结果被自动替换）
     private var typeset: TypesetOptions
@@ -107,11 +155,22 @@ public final class TranslationPipeline: @unchecked Sendable {
         self.typeset = config.typeset
     }
 
+    /// 追加一行日志（每次运行的第一行会清空旧日志）
     func log(_ s: String) {
-        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(s)"
-        logLines.append(line)
+        let line = "[\(Self.logDateFormatter.string(from: Date()))] \(s)\n"
+        let data = Data(line.utf8)
+        logLock.lock(); defer { logLock.unlock() }
         try? FileManager.default.ensureDirectory(files.logsDir)
-        try? (logLines.joined(separator: "\n") + "\n").write(to: files.translateLog, atomically: true, encoding: .utf8)
+        if !logStarted || !FileManager.default.fileExists(atPath: files.translateLog.path) {
+            logStarted = true
+            try? data.write(to: files.translateLog, options: .atomic)
+            return
+        }
+        if let h = try? FileHandle(forWritingTo: files.translateLog) {
+            _ = try? h.seekToEnd()
+            try? h.write(contentsOf: data)
+            try? h.close()
+        }
     }
 
     // MARK: 1. 解析
@@ -123,19 +182,7 @@ public final class TranslationPipeline: @unchecked Sendable {
         log("主文件：\(project.mainName)，翻译单元 \(doc.units.count) 个，占位符 \(doc.placeholders.count) 个")
         // 合并已有译文（断点续翻）
         if !config.retranslateAll, let old = try? JSONDecoder().decode(SegmentedDocument.self, from: Data(contentsOf: files.segments)) {
-            var byHash: [String: TransUnit] = [:]
-            for u in old.units where u.state == .done && u.translation != nil { byHash[u.hash] = u }
-            var reused = 0
-            for k in doc.units.indices {
-                if let o = byHash[doc.units[k].hash] {
-                    // 占位符编号可能不同：只有当原文完全相同才复用
-                    if o.source == doc.units[k].source {
-                        doc.units[k].translation = o.translation
-                        doc.units[k].state = .done
-                        reused += 1
-                    }
-                }
-            }
+            let reused = Self.reuseTranslations(from: old, into: &doc, plain: config.plainText)
             if reused > 0 { log("复用已有译文 \(reused) 段") }
         }
         try save(doc)
@@ -150,13 +197,84 @@ public final class TranslationPipeline: @unchecked Sendable {
         try data.write(to: files.segments, options: .atomic)
     }
 
+    // MARK: 译文复用
+
+    static let placeholderRegex = try! NSRegularExpression(pattern: #"\[\[M(\d+)\]\]"#)
+
+    /// 按出现顺序取出占位符编号
+    static func placeholderNumbers(_ s: String) -> [Int] {
+        let ns = s as NSString
+        return placeholderRegex.matches(in: s, range: NSRange(location: 0, length: ns.length)).compactMap { Int(ns.substring(with: $0.range(at: 1))) }
+    }
+
+    /// 与占位符编号无关的匹配键：文本中的编号统一抹去，再加上各占位符的实际内容
+    static func reuseKey(_ source: String, table: [String: String]) -> String {
+        let ns = source as NSString
+        let normalized = placeholderRegex.stringByReplacingMatches(in: source, range: NSRange(location: 0, length: ns.length), withTemplate: "[[M]]")
+        let contents = placeholderNumbers(source).map { table[String($0)] ?? "" }
+        return StableHash.hex(normalized + "\u{1}" + contents.joined(separator: "\u{1}"))
+    }
+
+    /// 把旧译文中的占位符编号换成新编号；遇到映射之外的编号返回 nil（不复用，宁可重译）
+    static func renumber(_ translation: String, map: [Int: Int]) -> String? {
+        let ns = translation as NSString
+        let matches = placeholderRegex.matches(in: translation, range: NSRange(location: 0, length: ns.length))
+        var out = ""
+        var last = 0
+        for m in matches {
+            guard let old = Int(ns.substring(with: m.range(at: 1))), let new = map[old] else { return nil }
+            out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+            out += "[[M\(new)]]"
+            last = m.range.location + m.range.length
+        }
+        out += ns.substring(from: last)
+        return out
+    }
+
+    /// 合并旧译文：原文完全相同直接复用；只是占位符编号变了（例如前文增删了公式、arXiv 新版本）也能复用。
+    static func reuseTranslations(from old: SegmentedDocument, into doc: inout SegmentedDocument, plain: Bool) -> Int {
+        var bySource: [String: TransUnit] = [:]
+        var byKey: [String: TransUnit] = [:]
+        for u in old.units where u.state == .done && u.translation != nil {
+            bySource[u.source] = u
+            byKey[reuseKey(u.source, table: old.placeholders)] = u
+        }
+        var reused = 0
+        for k in doc.units.indices where doc.units[k].state != .done {
+            let unit = doc.units[k]
+            // 原文（含占位符编号）完全相同：占位符内容在渲染时才代入，可直接复用
+            if let o = bySource[unit.source] {
+                doc.units[k].translation = o.translation
+                doc.units[k].state = .done
+                reused += 1
+                continue
+            }
+            guard let o = byKey[reuseKey(unit.source, table: doc.placeholders)], let t = o.translation else { continue }
+            let oldNums = placeholderNumbers(o.source)
+            let newNums = placeholderNumbers(unit.source)
+            guard oldNums.count == newNums.count else { continue }
+            var map: [Int: Int] = [:]
+            for (a, b) in zip(oldNums, newNums) { map[a] = b }
+            guard let remapped = renumber(t, map: map) else { continue }
+            let v = plain ? TranslationValidator.validatePlain(source: unit.source, translation: remapped)
+                          : TranslationValidator.validate(source: unit.source, translation: remapped)
+            guard let ok = v.text else { continue }
+            doc.units[k].translation = ok
+            doc.units[k].state = .done
+            reused += 1
+        }
+        return reused
+    }
+
     // MARK: 2. 术语表
 
     public func loadOrBuildGlossary(doc: SegmentedDocument) async -> [GlossaryEntry] {
-        if let data = try? Data(contentsOf: files.glossary), let g = try? JSONDecoder().decode([GlossaryEntry].self, from: data), !g.isEmpty {
+        // 关闭术语表时不使用旧的缓存；“全部重新翻译”时重新提取
+        guard config.useGlossary else { return [] }
+        if !config.retranslateAll, let data = try? Data(contentsOf: files.glossary),
+           let g = try? JSONDecoder().decode([GlossaryEntry].self, from: data), !g.isEmpty {
             return g
         }
-        guard config.useGlossary else { return [] }
         // 取正文开头约 6000 字符（引言部分）
         let order = doc.unitOrder()
         var excerpt = ""
@@ -220,13 +338,22 @@ public final class TranslationPipeline: @unchecked Sendable {
         return batches
     }
 
+    /// 额度用尽、未登录、取消：不再重试
     static func isFatal(_ error: Error) -> Bool {
         if error is CancellationError { return true }
-        if case CodexError.cancelled = error { return true }
-        if case CodexError.notInstalled = error { return true }
-        if case CodexError.notLoggedIn = error { return true }
+        if let c = error as? CodexError {
+            if case .cancelled = c { return true }
+            return c.isQuotaOrAuth
+        }
         let msg = error.localizedDescription.lowercased()
-        return msg.contains("usage limit") || msg.contains("rate limit") || msg.contains("unauthorized") || msg.contains("401") || msg.contains("login") || msg.contains("quota")
+        return msg.contains("usage limit") || msg.contains("unauthorized") || msg.contains("quota")
+    }
+
+    /// 速率限制：等更久再重试，而不是中止整篇翻译
+    static func isRateLimited(_ error: Error) -> Bool {
+        if let c = error as? CodexError { return c.isRateLimited }
+        let msg = error.localizedDescription.lowercased()
+        return msg.contains("rate limit") || msg.contains("too many requests")
     }
 
     public func translate(_ doc: inout SegmentedDocument, glossary: [GlossaryEntry], fractionRange: ClosedRange<Double>) async throws {
@@ -235,11 +362,26 @@ public final class TranslationPipeline: @unchecked Sendable {
         var index: [Int: Int] = [:]
         for (k, u) in doc.units.enumerated() { index[u.id] = k }
         let total = doc.units.count
+
+        // 进度：已落盘的计数 + 正在输出中的批次里已完整收到的片段数（流式回调在其它线程，故用锁）
+        let counts = LockedBox((done: 0, failed: 0))
+        let inflight = LockedBox<[Int: Int]>([:])
+        let stageBox = LockedBox("翻译中")
+        let progress = self.progress
+        let lo = fractionRange.lowerBound, hi = fractionRange.upperBound
+        let emit: @Sendable () -> Void = {
+            let c = counts.with { $0 }
+            let extra = inflight.with { $0.values.reduce(0, +) }
+            let done = min(total, c.done + extra)
+            let f = total == 0 ? 1 : Double(min(total, done + c.failed)) / Double(total)
+            progress(PipelineProgress(stage: stageBox.with { $0 }, fraction: lo + (hi - lo) * f, done: done, total: total, failed: c.failed))
+        }
         func report(_ stage: String) {
             let done = doc.units.filter { $0.state == .done }.count
             let failed = doc.units.filter { $0.state == .failed }.count
-            let f = total == 0 ? 1 : Double(done + failed) / Double(total)
-            progress(PipelineProgress(stage: stage, fraction: fractionRange.lowerBound + (fractionRange.upperBound - fractionRange.lowerBound) * f, done: done, total: total, failed: failed))
+            counts.with { $0 = (done, failed) }
+            stageBox.with { $0 = stage }
+            emit()
         }
 
         // 第一轮：批量翻译
@@ -248,7 +390,7 @@ public final class TranslationPipeline: @unchecked Sendable {
         log("待翻译 \(pending.count) 段，分 \(batches.count) 批，并发 \(config.concurrency)")
         report("翻译中")
 
-        func apply(_ result: [Int: String], batch: Batch, doc: inout SegmentedDocument) {
+        func apply(_ result: [Int: String], batch: Batch, missingReason: String?, doc: inout SegmentedDocument) {
             for it in batch.items {
                 guard let k = index[it.id] else { continue }
                 if let raw = result[it.id] {
@@ -264,7 +406,7 @@ public final class TranslationPipeline: @unchecked Sendable {
                     }
                 } else {
                     doc.units[k].state = .failed
-                    doc.units[k].error = "模型输出中缺少该片段"
+                    doc.units[k].error = missingReason ?? "模型输出中缺少该片段"
                 }
             }
         }
@@ -281,18 +423,33 @@ public final class TranslationPipeline: @unchecked Sendable {
                     next += 1
                     group.addTask {
                         var lastErr: Error?
+                        var remaining = batch.items
+                        var collected: [Int: String] = [:]
                         for attempt in 0..<3 {
                             try Task.checkCancellation()
+                            let partial = LockedBox<[Int: String]>([:])
+                            let already = collected.count
                             do {
-                                let r = try await translator.translate(batch.items, retryNote: batch.retryNote)
-                                return (bi, r, nil)
+                                let r = try await translator.translate(remaining, retryNote: batch.retryNote) { got in
+                                    partial.with { $0 = got }
+                                    inflight.with { $0[bi] = already + got.count }
+                                    emit()
+                                }
+                                collected.merge(r) { _, new in new }
+                                return (bi, collected, nil)
                             } catch {
                                 lastErr = error
                                 if Self.isFatal(error) { throw error }
-                                try await Task.sleep(nanoseconds: UInt64(2_000_000_000 * (attempt + 1)))
+                                // 保留这次已经完整输出的片段，下一次只翻译剩下的
+                                collected.merge(partial.with { $0 }) { _, new in new }
+                                remaining = remaining.filter { collected[$0.id] == nil }
+                                if remaining.isEmpty { return (bi, collected, nil) }
+                                let seconds = Self.isRateLimited(error) ? 20 * (attempt + 1) : 2 * (attempt + 1)
+                                try await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
                             }
                         }
-                        return (bi, nil, lastErr?.localizedDescription ?? "未知错误")
+                        let message = lastErr?.localizedDescription ?? "未知错误"
+                        return (bi, collected.isEmpty ? nil : collected, message)
                     }
                 }
                 for _ in 0..<max(1, config.concurrency) { addTask() }
@@ -306,8 +463,10 @@ public final class TranslationPipeline: @unchecked Sendable {
                         break
                     }
                     guard let (bi, result, err) = item else { break }
+                    inflight.with { $0[bi] = nil }
                     if let result {
-                        apply(result, batch: batches[bi], doc: &doc)
+                        apply(result, batch: batches[bi], missingReason: err, doc: &doc)
+                        if let err { log("第 \(bi + 1) 批只完成了 \(result.count)/\(batches[bi].items.count) 段：\(err)") }
                     } else {
                         log("第 \(bi + 1) 批失败：\(err ?? "")")
                         for it in batches[bi].items {
@@ -371,15 +530,44 @@ public final class TranslationPipeline: @unchecked Sendable {
         { p in self.files.buildDir.appendingPathComponent(p.mainFile.relativePath(from: self.files.sourceDir)).deletingLastPathComponent() }
     }
 
+    /// 原文编译检查的结果缓存（源码、排版设置、TeX 环境都没变时可跳过，“仅重新编译”因此快很多）
+    struct BaselineCache: Codable {
+        var key: String
+        var engine: TeXEngine
+        var errors: [String]
+        var fonts: CJKFontSet
+    }
+
+    var baselineCacheURL: URL { files.logsDir.appendingPathComponent("baseline-cache.json") }
+
+    func baselineKey(original: String, toolchain tc: TeXToolchain) -> String {
+        // 必须排序键名：JSONEncoder 默认的键顺序每次启动可能不同，会让缓存永远命中不了
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let typesetJSON = (try? encoder.encode(config.typeset)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let parts = [original, config.preferredEngine?.rawValue ?? "", typesetJSON, tc.xelatex ?? "", tc.pdflatex ?? "", tc.tectonic ?? ""]
+        return StableHash.hex(parts.joined(separator: "\u{1}"), bytes: 16)
+    }
+
     /// 编译原文（注入中文支持但不翻译），选出能用的引擎并记录原文自身的错误
-    public func baseline(_ doc: SegmentedDocument, project: LatexProject) async throws -> (TeXEngine?, Set<String>) {
+    /// - quiet: 与翻译并行执行时不汇报阶段，避免进度文字来回跳动
+    public func baseline(_ doc: SegmentedDocument, project: LatexProject, quiet: Bool = false) async throws -> (TeXEngine?, Set<String>) {
         let tc = TeXToolchain.detect()
         guard tc.hasAny else { return (nil, []) }
-        try prepareBuildDir()
         let original = doc.render(translated: false).text
+        let key = baselineKey(original: original, toolchain: tc)
+        if let data = try? Data(contentsOf: baselineCacheURL), let cache = try? JSONDecoder().decode(BaselineCache.self, from: data),
+           cache.key == key, tc.available.contains(cache.engine) {
+            if !FileManager.default.fileExists(atPath: files.buildDir.path) { try prepareBuildDir() }
+            typeset.fonts = cache.fonts
+            log("原文编译检查：使用缓存结果（\(cache.engine.rawValue)）")
+            return (cache.engine, Set(cache.errors))
+        }
+        try prepareBuildDir()
         for engine in engineOrder(tc) {
+            try Task.checkCancellation()
             // 先用中文样张确认这个引擎能正常显示中文（避免生成满是方块的 PDF）
-            progress(PipelineProgress(stage: "检查中文排版环境（\(engine.rawValue)）", fraction: 0.05))
+            if !quiet { progress(PipelineProgress(stage: "检查中文排版环境（\(engine.rawValue)）", fraction: 0.05)) }
             let (fonts, probe) = await CJKDoctor.resolveFonts(preferred: config.typeset.fonts, engine: engine, toolchain: tc)
             guard let fonts else {
                 let msg = "\(engine.rawValue) 无法正常排版中文：\(probe.summary)"
@@ -391,12 +579,17 @@ public final class TranslationPipeline: @unchecked Sendable {
                 log("部分中文字体不可用，已自动改用：\(fonts.summary)")
             }
             typeset.fonts = fonts
-            progress(PipelineProgress(stage: "检查原文能否编译（\(engine.rawValue)）", fraction: 0.06))
+            if !quiet { progress(PipelineProgress(stage: "检查原文能否编译（\(engine.rawValue)）", fraction: 0.06)) }
             _ = try writeMain(original, project: project, engine: engine)
             let r = await LatexCompiler.compile(dir: buildMainDir(project), mainName: project.mainName, engine: engine, toolchain: tc, hadBbl: project.hasBbl)
+            try Task.checkCancellation()
             log("原文编译（\(engine.rawValue)）：\(r.succeeded ? "成功" : "失败")，\(r.pageCount) 页，\(r.errors.count) 个错误，\(String(format: "%.1f", r.duration))s")
             if r.succeeded {
-                return (engine, Set(r.errors.map(Self.normalizeError)))
+                let errors = Set(r.errors.map(Self.normalizeError))
+                let cache = BaselineCache(key: key, engine: engine, errors: Array(errors), fonts: fonts)
+                try? FileManager.default.ensureDirectory(files.logsDir)
+                try? JSONEncoder().encode(cache).write(to: baselineCacheURL, options: .atomic)
+                return (engine, errors)
             }
             try? r.log.write(to: files.logsDir.appendingPathComponent("baseline-\(engine.rawValue).log"), atomically: true, encoding: .utf8)
         }
@@ -407,18 +600,28 @@ public final class TranslationPipeline: @unchecked Sendable {
         let tc = TeXToolchain.detect()
         try? FileManager.default.ensureDirectory(files.logsDir)
         var last: CompileResult?
+        var lastWasFull = false
         var index: [Int: Int] = [:]
         for (k, u) in doc.units.enumerated() { index[u.id] = k }
+        let mainDir = buildMainDir(project)
+        func fullCompile(_ frac: Double) async -> CompileResult {
+            await LatexCompiler.compile(dir: mainDir, mainName: project.mainName, engine: engine, toolchain: tc, hadBbl: project.hasBbl) { stage in
+                self.progress(PipelineProgress(stage: stage, fraction: frac))
+            }
+        }
         for round in 0..<config.maxRepairRounds {
             try Task.checkCancellation()
             let frac = fractionRange.lowerBound + (fractionRange.upperBound - fractionRange.lowerBound) * Double(round) / Double(config.maxRepairRounds)
             progress(PipelineProgress(stage: round == 0 ? "编译中文 PDF" : "修复编译错误（第 \(round) 轮）", fraction: frac))
             let rendered = doc.render(translated: true)
             let offset = try writeMain(rendered.text, project: project, engine: engine)
-            let r = await LatexCompiler.compile(dir: buildMainDir(project), mainName: project.mainName, engine: engine, toolchain: tc, hadBbl: project.hasBbl) { stage in
-                self.progress(PipelineProgress(stage: stage, fraction: frac))
-            }
+            // 第一次完整编译（多遍 + 参考文献）；之后的修复轮次只编译一遍来定位错误，修好后再完整编译一次
+            let full = round == 0
+            let r = full ? await fullCompile(frac)
+                         : await LatexCompiler.compileOnce(dir: mainDir, mainName: project.mainName, engine: engine, toolchain: tc, timeout: 240)
+            try Task.checkCancellation()
             last = r
+            lastWasFull = full
             try? r.log.write(to: files.compileLog, atomically: true, encoding: .utf8)
             let newErrors = r.errors.filter { !baselineErrors.contains(Self.normalizeError($0)) }
             log("译文编译第 \(round + 1) 次：\(r.succeeded ? "生成 PDF \(r.pageCount) 页" : "失败")，新增错误 \(newErrors.count) 个")
@@ -450,6 +653,19 @@ public final class TranslationPipeline: @unchecked Sendable {
             }
             try? save(doc)
         }
+        // 最后一次是单遍诊断编译：再完整编译一次，生成带目录、交叉引用和参考文献的最终 PDF
+        if last != nil && !lastWasFull {
+            try Task.checkCancellation()
+            let frac = fractionRange.upperBound
+            progress(PipelineProgress(stage: "生成最终中文 PDF", fraction: frac))
+            let rendered = doc.render(translated: true)
+            _ = try writeMain(rendered.text, project: project, engine: engine)
+            let r = await fullCompile(frac)
+            try Task.checkCancellation()
+            last = r
+            try? r.log.write(to: files.compileLog, atomically: true, encoding: .utf8)
+            log("最终完整编译：\(r.succeeded ? "生成 PDF \(r.pageCount) 页" : "失败")")
+        }
         return last
     }
 
@@ -457,18 +673,25 @@ public final class TranslationPipeline: @unchecked Sendable {
 
     public func run() async throws -> PipelineOutcome {
         progress(PipelineProgress(stage: "解析 LaTeX 源码", fraction: 0.02))
-        var (project, doc) = try prepare()
+        let prepared = try prepare()
+        let project = prepared.0
+        var doc = prepared.1
         var outcome = PipelineOutcome()
 
-        let (engine, baseErrors) = try await baseline(doc, project: project)
-        if engine == nil { log("原文无法用现有 TeX 引擎编译，将只生成双语对照视图") }
+        // 原文编译检查（可能要几分钟）与术语表、翻译互不依赖，放在后台并行
+        let originalDoc = doc
+        async let baseResult = baseline(originalDoc, project: project, quiet: true)
 
-        progress(PipelineProgress(stage: "提取术语表", fraction: 0.08))
+        progress(PipelineProgress(stage: "提取术语表", fraction: 0.05))
         let glossary = await loadOrBuildGlossary(doc: doc)
         try Task.checkCancellation()
 
-        try await translate(&doc, glossary: glossary, fractionRange: 0.1...0.86)
+        try await translate(&doc, glossary: glossary, fractionRange: 0.08...0.86)
         try Task.checkCancellation()
+
+        progress(PipelineProgress(stage: "等待原文编译检查完成", fraction: 0.86, done: doc.doneCount, total: doc.units.count))
+        let (engine, baseErrors) = try await baseResult
+        if engine == nil { log("原文无法用现有 TeX 引擎编译，将只生成双语对照视图") }
 
         if let engine {
             let r = try await build(&doc, project: project, engine: engine, baselineErrors: baseErrors, fractionRange: 0.86...0.98)

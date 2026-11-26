@@ -258,6 +258,8 @@ public enum LatexCompiler {
         var fullLog = ""
 
         func runEngine(_ exe: String, _ pass: Int) async -> Bool {
+            // 已取消就不再启动新的一遍（调用方会检查取消并抛出）
+            if Task.isCancelled { return false }
             onStage?("编译第 \(pass) 遍")
             let args = ["-interaction=nonstopmode", "-file-line-error", "-no-shell-escape", mainName]
             let r = try? await ProcessRunner.run(exe, args, cwd: dir, environment: env, timeout: timeout, captureOutput: false)
@@ -279,6 +281,9 @@ public enum LatexCompiler {
                 return CompileResult(engine: engine, pdf: nil, log: "未找到 \(engine.rawValue)", errors: [CompileError(line: nil, message: "未找到 \(engine.rawValue)")], duration: 0, pageCount: 0)
             }
             _ = await runEngine(exe, 1)
+            if Task.isCancelled {
+                return CompileResult(engine: engine, pdf: nil, log: "[已取消]", errors: [], duration: Date().timeIntervalSince(start), pageCount: 0)
+            }
             // 参考文献
             let aux = TextFile.read(dir.appendingPathComponent(base + ".aux")) ?? ""
             let bcf = dir.appendingPathComponent(base + ".bcf")

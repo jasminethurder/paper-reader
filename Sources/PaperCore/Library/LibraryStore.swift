@@ -41,13 +41,41 @@ public enum LibraryError: LocalizedError {
     }
 }
 
+/// 加载文献库的结果（含无法读取 / 已从备份恢复的论文，供界面提示）
+public struct LibraryLoadResult: Sendable {
+    public var papers: [Paper] = []
+    /// paper.json 损坏且没有可用备份的论文文件夹名
+    public var unreadable: [String] = []
+    /// 已从 paper.json.bak 恢复的论文
+    public var recovered: [String] = []
+    /// 仍在从 iCloud 下载、本次未能加载的论文数
+    public var pendingDownload: Int = 0
+    /// 分类与标签颜色（library.json）
+    public var index = LibraryIndex()
+    /// library.json 损坏（已移到一旁）
+    public var indexCorrupted = false
+}
+
 /// 文献库存储：每篇论文一个文件夹（paper.json + PDF + 源码 + 译文 ...），
 /// 另有 library.json 保存分类和标签颜色。按文件夹存储便于用 iCloud Drive / 网盘在多台 Mac 间同步。
+///
+/// 所有写入都经过同一个串行队列，保证先后顺序（旧数据不会覆盖新数据）；
+/// 写入前把上一版保存为 .bak，读取失败时自动从备份恢复。
 public final class LibraryStore: @unchecked Sendable {
     public let root: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private let ioQueue = DispatchQueue(label: "library.io", qos: .utility)
+
+    /// 写入失败时的回调（任意线程调用），由界面设置用于提示
+    private static let errorHandler = LockedBox<(@Sendable (String) -> Void)?>(nil)
+    public static func setWriteErrorHandler(_ handler: (@Sendable (String) -> Void)?) {
+        errorHandler.with { $0 = handler }
+    }
+    static func reportWriteError(_ message: String) {
+        let h = errorHandler.with { $0 }
+        h?(message)
+    }
 
     public init(root: URL) {
         self.root = root
@@ -77,78 +105,156 @@ public final class LibraryStore: @unchecked Sendable {
     // MARK: 读取
 
     public func loadIndex() -> LibraryIndex {
-        guard let data = try? Data(contentsOf: indexURL), let idx = try? decoder.decode(LibraryIndex.self, from: data) else {
-            return LibraryIndex()
-        }
-        return idx
+        loadIndexReportingCorruption().index
     }
 
-    public func loadAllPapers() -> [Paper] {
+    /// 读取 library.json；损坏时尝试 .bak，仍失败则把损坏文件移到一旁（避免之后的保存覆盖掉它）
+    func loadIndexReportingCorruption() -> (index: LibraryIndex, corrupted: Bool) {
         let fm = FileManager.default
-        guard let dirs = try? fm.contentsOfDirectory(at: papersDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return [] }
-        var result: [Paper] = []
-        result.reserveCapacity(dirs.count)
+        guard fm.fileExists(atPath: indexURL.path) else { return (LibraryIndex(), false) }
+        if let data = try? Data(contentsOf: indexURL), let idx = try? decoder.decode(LibraryIndex.self, from: data) {
+            return (idx, false)
+        }
+        let bak = Self.backupURL(indexURL)
+        if let data = try? Data(contentsOf: bak), let idx = try? decoder.decode(LibraryIndex.self, from: data) {
+            Self.quarantine(indexURL)
+            try? fm.copyItem(at: bak, to: indexURL)
+            return (idx, false)
+        }
+        Self.quarantine(indexURL)
+        return (LibraryIndex(), true)
+    }
+
+    public func loadAllPapers() -> [Paper] { loadLibrary().papers }
+
+    /// 加载全部论文与分类信息。paper.json 损坏时从 .bak 恢复；iCloud 中尚未下载的文件会触发下载。
+    public func loadLibrary() -> LibraryLoadResult {
+        var out = LibraryLoadResult()
+        let fm = FileManager.default
+        let (index, indexCorrupted) = loadIndexReportingCorruption()
+        out.index = index
+        out.indexCorrupted = indexCorrupted
+        guard let dirs = try? fm.contentsOfDirectory(at: papersDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return out }
+        out.papers.reserveCapacity(dirs.count)
         for d in dirs {
+            guard (try? d.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
             let meta = d.appendingPathComponent("paper.json")
-            guard let data = try? Data(contentsOf: meta), var p = try? decoder.decode(Paper.self, from: data) else { continue }
+            guard fm.fileExists(atPath: meta.path) else {
+                // iCloud 中被“优化存储”移走的文件：占位文件名为 .paper.json.icloud
+                if fm.fileExists(atPath: d.appendingPathComponent(".paper.json.icloud").path) {
+                    try? fm.startDownloadingUbiquitousItem(at: meta)
+                    out.pendingDownload += 1
+                }
+                continue
+            }
+            var paper = (try? Data(contentsOf: meta)).flatMap { try? decoder.decode(Paper.self, from: $0) }
+            if paper == nil {
+                let bak = Self.backupURL(meta)
+                if let data = try? Data(contentsOf: bak), let p = try? decoder.decode(Paper.self, from: data) {
+                    Self.quarantine(meta)
+                    try? fm.copyItem(at: bak, to: meta)
+                    paper = p
+                    out.recovered.append(d.lastPathComponent)
+                } else {
+                    out.unreadable.append(d.lastPathComponent)
+                    continue
+                }
+            }
+            guard var p = paper else { continue }
             // 文件夹名为准（防止手动改名导致不一致）
             p.id = d.lastPathComponent
             // 若上次运行中途退出，修正“进行中”状态
             if p.translation.status == .running { p.translation.status = .cancelled; p.translation.stage = "已中断" }
             if p.summaryStatus == .running { p.summaryStatus = .cancelled }
-            result.append(p)
+            out.papers.append(p)
         }
-        return result
+        return out
     }
 
     // MARK: 写入
 
+    static func backupURL(_ url: URL) -> URL { url.appendingPathExtension("bak") }
+
+    /// 把无法解析的文件改名保留（xxx.json.corrupt-时间戳），不删除，方便手动找回
+    public static func quarantine(_ url: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let target = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + ".corrupt-\(stamp)")
+        try? fm.moveItem(at: url, to: target)
+    }
+
+    /// 原子写入；backup 为 true 时先把当前文件复制为 .bak
+    static func write(_ data: Data, to url: URL, backup: Bool) throws {
+        let fm = FileManager.default
+        try fm.ensureDirectory(url.deletingLastPathComponent())
+        if backup, let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber, size.intValue > 0 {
+            let bak = backupURL(url)
+            try? fm.removeItem(at: bak)
+            try? fm.copyItem(at: url, to: bak)
+        }
+        try data.write(to: url, options: .atomic)
+    }
+
     public func save(_ paper: Paper) {
         let url = files(for: paper.id).metadata
-        guard let data = try? encoder.encode(paper) else { return }
+        let title = paper.displayTitle
+        let data: Data
+        do { data = try encoder.encode(paper) } catch {
+            Self.reportWriteError("无法保存「\(title)」：\(error.localizedDescription)")
+            return
+        }
         ioQueue.async {
-            try? FileManager.default.ensureDirectory(url.deletingLastPathComponent())
-            try? data.write(to: url, options: .atomic)
+            do { try Self.write(data, to: url, backup: true) } catch {
+                Self.reportWriteError("无法保存「\(title)」：\(error.localizedDescription)")
+            }
         }
     }
 
+    /// 同步保存（排在之前所有异步写入之后执行，保证顺序）
     public func saveSync(_ paper: Paper) throws {
         let url = files(for: paper.id).metadata
-        try FileManager.default.ensureDirectory(url.deletingLastPathComponent())
-        try encoder.encode(paper).write(to: url, options: .atomic)
+        let data = try encoder.encode(paper)
+        try ioQueue.sync { try Self.write(data, to: url, backup: true) }
     }
 
     public func saveIndex(_ index: LibraryIndex) {
-        guard let data = try? encoder.encode(index) else { return }
         let url = indexURL
-        ioQueue.async { try? data.write(to: url, options: .atomic) }
+        let data: Data
+        do { data = try encoder.encode(index) } catch {
+            Self.reportWriteError("无法保存分类信息：\(error.localizedDescription)")
+            return
+        }
+        ioQueue.async {
+            do { try Self.write(data, to: url, backup: true) } catch {
+                Self.reportWriteError("无法保存分类信息：\(error.localizedDescription)")
+            }
+        }
     }
 
     /// 附件单独保存，阅读时接在正文之后，已有的页码保持不变。
+    /// 复制与解析 PDF 在调用方线程完成，只有最后的改名在写入队列中执行，不会阻塞其它保存。
     public func addSupplement(_ source: URL, to id: String) throws -> Int {
-        try ioQueue.sync {
-            let files = files(for: id)
-            let fm = FileManager.default
-            guard fm.fileExists(atPath: files.originalPDF.path) else { throw PaperPDFError.missingOriginal }
-            let existing = files.supplementaryPDFs
-            guard !([files.originalPDF] + existing).contains(where: { fm.contentsEqual(atPath: source.path, andPath: $0.path) }) else {
-                throw PaperPDFError.alreadyAttached
-            }
+        let files = files(for: id)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: files.originalPDF.path) else { throw PaperPDFError.missingOriginal }
+        guard !([files.originalPDF] + files.supplementaryPDFs).contains(where: { fm.contentsEqual(atPath: source.path, andPath: $0.path) }) else {
+            throw PaperPDFError.alreadyAttached
+        }
 
-            // 在同一目录准备文件，验证后再发布，避免阅读器加载到只复制了一部分的附件。
-            if !fm.fileExists(atPath: files.supplementsDir.path) {
-                try fm.createDirectory(at: files.supplementsDir, withIntermediateDirectories: false)
-            }
-            let token = UUID().uuidString
-            let incoming = files.supplementsDir.appendingPathComponent(".\(token).pdf")
-            defer { try? fm.removeItem(at: incoming) }
-            try fm.copyItem(at: source, to: incoming)
-            let pageCount = try PaperPDF.read(incoming, name: source.lastPathComponent).pageCount
-            let lastSequence = existing.last.flatMap { Int($0.lastPathComponent.prefix(8)) } ?? 0
+        // 在同一目录准备文件，验证后再发布，避免阅读器加载到只复制了一部分的附件。
+        try fm.createDirectory(at: files.supplementsDir, withIntermediateDirectories: true)
+        let token = UUID().uuidString
+        let incoming = files.supplementsDir.appendingPathComponent(".\(token).pdf")
+        defer { try? fm.removeItem(at: incoming) }
+        try fm.copyItem(at: source, to: incoming)
+        let pageCount = try PaperPDF.read(incoming, name: source.lastPathComponent).pageCount
+        try ioQueue.sync {
+            let lastSequence = files.supplementaryPDFs.last.flatMap { Int($0.lastPathComponent.prefix(8)) } ?? 0
             let filename = String(format: "%08d", lastSequence + 1) + "-\(token).pdf"
             try fm.moveItem(at: incoming, to: files.supplementsDir.appendingPathComponent(filename))
-            return pageCount
         }
+        return pageCount
     }
 
     /// 移到废纸篓（可恢复）
@@ -181,14 +287,15 @@ public final class LibraryStore: @unchecked Sendable {
     public func writeJSON<T: Encodable>(_ value: T, to url: URL) {
         guard let data = try? encoder.encode(value) else { return }
         ioQueue.async {
-            try? FileManager.default.ensureDirectory(url.deletingLastPathComponent())
-            try? data.write(to: url, options: .atomic)
+            do { try Self.write(data, to: url, backup: false) } catch {
+                Self.reportWriteError("写入 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+            }
         }
     }
 
     public func writeJSONSync<T: Encodable>(_ value: T, to url: URL) throws {
-        try FileManager.default.ensureDirectory(url.deletingLastPathComponent())
-        try encoder.encode(value).write(to: url, options: .atomic)
+        let data = try encoder.encode(value)
+        try ioQueue.sync { try Self.write(data, to: url, backup: false) }
     }
 
     /// 等待所有异步写入完成

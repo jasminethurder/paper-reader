@@ -157,11 +157,17 @@ final class AnnotationStore {
     let url: URL
     var items: [PaperAnnotation] = []
     var revision = 0
+    /// 所有标注文件共用一个串行写队列，保证写入顺序
+    private static let writeQueue = DispatchQueue(label: "annotations.write", qos: .utility)
 
     init(url: URL) {
         self.url = url
-        if let data = try? Data(contentsOf: url), let list = try? JSONDecoder.iso.decode([PaperAnnotation].self, from: data) {
+        guard let data = try? Data(contentsOf: url) else { return }
+        if let list = PaperAnnotation.decodeList(data) {
             items = list
+        } else {
+            // 文件无法解析：改名保留，避免下次保存时用空列表覆盖掉用户的标注
+            LibraryStore.quarantine(url)
         }
     }
 
@@ -181,9 +187,15 @@ final class AnnotationStore {
 
     private func changed() {
         revision += 1
-        let data = try? JSONEncoder.pretty.encode(items)
+        guard let data = try? JSONEncoder.pretty.encode(items) else { return }
         let url = self.url
-        DispatchQueue.global(qos: .utility).async { try? data?.write(to: url, options: .atomic) }
+        Self.writeQueue.async {
+            do { try data.write(to: url, options: .atomic) } catch {
+                Task { @MainActor in
+                    NotificationCenter.default.post(name: .libraryWriteFailed, object: "保存标注失败：\(error.localizedDescription)")
+                }
+            }
+        }
     }
 
     var sorted: [PaperAnnotation] {

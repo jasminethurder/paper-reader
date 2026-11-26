@@ -28,12 +28,19 @@ public final class HTTPClient: @unchecked Sendable {
     public func configure(mode: ProxyMode, custom: String) {
         var proxy: ShellEnvironment.ProxySetting? = nil
         var direct = false
+        var child: ShellEnvironment.ChildProxy = .inherit
         switch mode {
         case .automatic: proxy = ShellEnvironment.shared.proxyFromEnvironment
         case .system: proxy = nil
-        case .custom: proxy = ShellEnvironment.parseProxy(custom)
-        case .direct: direct = true
+        case .custom:
+            proxy = ShellEnvironment.parseProxy(custom)
+            if let proxy { child = .custom(proxy) }
+        case .direct:
+            direct = true
+            child = .direct
         }
+        // Codex、TeX 等子进程也使用同样的代理（以前只有下载生效）
+        ShellEnvironment.shared.setChildProxy(child)
         let s = Self.makeSession(proxy: proxy, direct: direct)
         lock.lock()
         self.mode = mode
@@ -60,7 +67,7 @@ public final class HTTPClient: @unchecked Sendable {
     static func makeSession(proxy: ShellEnvironment.ProxySetting?, direct: Bool) -> URLSession {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 600
+        config.timeoutIntervalForResource = 1800
         config.httpAdditionalHeaders = ["User-Agent": userAgent]
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         if direct {
@@ -85,29 +92,90 @@ public final class HTTPClient: @unchecked Sendable {
         return URLSession(configuration: config)
     }
 
+    // MARK: 重试
+
+    static let maxAttempts = 3
+
+    /// 网络抖动类错误可以重试；取消、证书、地址错误等不重试
+    static func isTransient(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        guard let u = error as? URLError else { return false }
+        switch u.code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+             .notConnectedToInternet, .resourceUnavailable, .badServerResponse, .secureConnectionFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 429 / 5xx 可以重试
+    static func isRetryableStatus(_ code: Int) -> Bool { code == 429 || (500...599).contains(code) }
+
+    /// 重试前的等待：优先使用服务器给的 Retry-After（最多 60 秒），否则指数退避
+    static func backoff(attempt: Int, response: HTTPURLResponse?) -> UInt64 {
+        if let s = response?.value(forHTTPHeaderField: "Retry-After"), let sec = Double(s.trimmingCharacters(in: .whitespaces)) {
+            return UInt64(min(60, max(1, sec)) * 1_000_000_000)
+        }
+        return UInt64(pow(2.0, Double(attempt)) * 1_500_000_000)
+    }
+
     public func data(from url: URL) async throws -> (Data, HTTPURLResponse) {
         var req = URLRequest(url: url)
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        return (data, http)
+        var attempt = 0
+        while true {
+            do {
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                if Self.isRetryableStatus(http.statusCode) && attempt + 1 < Self.maxAttempts {
+                    try await Task.sleep(nanoseconds: Self.backoff(attempt: attempt, response: http))
+                    attempt += 1
+                    continue
+                }
+                return (data, http)
+            } catch {
+                guard Self.isTransient(error), attempt + 1 < Self.maxAttempts else { throw error }
+                try await Task.sleep(nanoseconds: Self.backoff(attempt: attempt, response: nil))
+                attempt += 1
+            }
+        }
     }
 
-    /// 下载文件到指定位置，带进度回调（0...1，未知总长时为 -1）
-    public func download(from url: URL, to destination: URL, progress: (@Sendable (Double) -> Void)? = nil) async throws -> HTTPURLResponse {
+    /// 下载文件到指定位置，带进度回调（0...1，未知总长时为 -1）。
+    /// 先下载到临时文件，`validate` 通过后才替换目标文件，失败时保留原来的文件。
+    public func download(from url: URL, to destination: URL, progress: (@Sendable (Double) -> Void)? = nil,
+                         validate: ((URL) throws -> Void)? = nil) async throws -> HTTPURLResponse {
         var req = URLRequest(url: url)
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        let delegate = DownloadProgressDelegate(progress: progress)
-        let (tmp, resp) = try await session.download(for: req, delegate: delegate)
-        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        guard (200..<300).contains(http.statusCode) else {
-            try? FileManager.default.removeItem(at: tmp)
-            throw HTTPError.status(http.statusCode, url)
+        var attempt = 0
+        while true {
+            do {
+                let delegate = DownloadProgressDelegate(progress: progress)
+                let (tmp, resp) = try await session.download(for: req, delegate: delegate)
+                guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                guard (200..<300).contains(http.statusCode) else {
+                    try? FileManager.default.removeItem(at: tmp)
+                    if Self.isRetryableStatus(http.statusCode) && attempt + 1 < Self.maxAttempts {
+                        try await Task.sleep(nanoseconds: Self.backoff(attempt: attempt, response: http))
+                        attempt += 1
+                        continue
+                    }
+                    throw HTTPError.status(http.statusCode, url)
+                }
+                defer { try? FileManager.default.removeItem(at: tmp) }
+                try validate?(tmp)
+                try FileManager.default.ensureDirectory(destination.deletingLastPathComponent())
+                // 临时文件可能在另一个卷上（文献库放在外置盘时），moveItem 会自动跨卷复制
+                if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
+                try FileManager.default.moveItem(at: tmp, to: destination)
+                return http
+            } catch {
+                guard Self.isTransient(error), attempt + 1 < Self.maxAttempts else { throw error }
+                try await Task.sleep(nanoseconds: Self.backoff(attempt: attempt, response: nil))
+                attempt += 1
+            }
         }
-        try FileManager.default.ensureDirectory(destination.deletingLastPathComponent())
-        if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
-        try FileManager.default.moveItem(at: tmp, to: destination)
-        return http
     }
 }
 

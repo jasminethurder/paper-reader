@@ -15,5 +15,7 @@ let package = Package(
         .executableTarget(name: "PaperReader", dependencies: ["PaperCore"], path: "Sources/PaperReader"),
         // 命令行调试工具（用于测试流水线）
         .executableTarget(name: "prtool", dependencies: ["PaperCore"], path: "Sources/prtool"),
+        // 单元测试（swift test）
+        .testTarget(name: "PaperCoreTests", dependencies: ["PaperCore"], path: "Tests/PaperCoreTests"),
     ]
 )

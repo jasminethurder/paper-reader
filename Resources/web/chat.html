@@ -78,7 +78,32 @@
     if (streaming) (body.lastElementChild || body).classList.add("cursor");
   }
 
-  window.render = function (s) {
+  // 同一帧内的多次更新只渲染一次
+  let pendingState = null;
+  let frameScheduled = false;
+  function schedule(s) {
+    pendingState = s;
+    if (frameScheduled) return;
+    frameScheduled = true;
+    requestAnimationFrame(() => {
+      frameScheduled = false;
+      const p = pendingState;
+      pendingState = null;
+      if (p) doRender(p);
+    });
+  }
+  window.render = function (s) { schedule(s); };
+  // 流式输出：只更新最后一条消息与状态
+  window.updateLast = function (m, st) {
+    const base = pendingState || state;
+    const msgs = base.messages.slice();
+    const i = msgs.findIndex((x) => x.id === m.id);
+    if (i < 0) return;
+    msgs[i] = m;
+    schedule(Object.assign({}, base, st, { messages: msgs, scrollToBottom: !!(pendingState && pendingState.scrollToBottom) }));
+  };
+
+  function doRender(s) {
     state = s;
     const list = document.getElementById("list");
     const nearBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 120;
@@ -91,7 +116,9 @@
       let wrap = list.querySelector('[data-id="' + m.id + '"]');
       const isLast = idx === s.messages.length - 1;
       const streaming = s.responding && isLast && m.role === "assistant";
-      const key = m.text + "|" + streaming + "|" + m.failed;
+      // 只用长度和结尾做比较键，避免每次都拼接所有消息的全文
+      const t = m.text || "";
+      const key = t.length + "|" + t.slice(-48) + "|" + streaming + "|" + m.failed;
       if (!wrap) {
         wrap = buildMessage(m);
         list.appendChild(wrap);
@@ -122,7 +149,7 @@
       }
     }
     if (nearBottom || s.scrollToBottom) window.scrollTo(0, document.body.scrollHeight);
-  };
+  }
 
   document.addEventListener("click", (e) => {
     const a = e.target.closest("a");
