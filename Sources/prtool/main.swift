@@ -1,11 +1,13 @@
 import Foundation
 import PaperCore
+import PDFKit
 
 // 命令行调试工具：
 //   prtool fetch <arxiv链接> <论文目录>
 //   prtool segment <论文目录> [显示的单元数]
 //   prtool build <论文目录> --fake            （假翻译 + 编译，用于测试排版）
 //   prtool translate <论文目录> [--model m] [--effort e] [--limit N] [--concurrency N]
+//   prtool align <论文目录>                    （对照模式的段落对齐，打印锚点）
 //   prtool models
 //   prtool ask "问题" [--model m] [--effort e]
 
@@ -186,6 +188,19 @@ case "import":
         try JSONEncoder.pretty.encode(p).write(to: files.metadata)
     }
     try? FileManager.default.removeItem(at: work)
+
+case "align":
+    guard args.count >= 2 else { fail("用法：prtool align <dir>") }
+    let files = PaperFiles(dir: URL(fileURLWithPath: args[1]))
+    guard let data = try? Data(contentsOf: files.segments), let seg = try? JSONDecoder().decode(SegmentedDocument.self, from: data) else { fail("没有 segments.json") }
+    guard let a = PDFDocument(url: files.originalPDF), let b = PDFDocument(url: files.translatedPDF) else { fail("缺少 original.pdf 或 translated.pdf") }
+    let pairs = PDFAligner.pairs(from: seg)
+    let t0 = Date()
+    let al = PDFAligner.align(original: a, translated: b, pairs: pairs)
+    print("段落 \(pairs.count)，锚点 \(al.anchors.count)（滚动用 \(al.scrollAnchors.count)），原文 \(al.pageCountA) 页，中文 \(al.pageCountB) 页，用时 \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
+    for x in al.anchors { print(String(format: "  单元 %3d  原文 %6.3f  中文 %6.3f", x.unit, x.a.position, x.b.position)) }
+    let missing = Set(pairs.map(\.unit)).subtracting(al.anchors.map(\.unit)).sorted()
+    if !missing.isEmpty { print("未找到：\(missing)") }
 
 case "models":
     let models = try await CodexService.shared.listModels()

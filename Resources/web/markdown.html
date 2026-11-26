@@ -11,6 +11,7 @@
   .md h2:first-child { margin-top: 0; }
   .md h2 { display: flex; align-items: center; gap: 8px; }
   .empty { color: var(--fg-faint); text-align: center; margin-top: 30vh; }
+  a[href^="pr-page:"] { text-decoration: none; border-bottom: 1px dashed currentColor; }
 </style>
 <script src="vendor/katex/katex.min.js"></script>
 <script src="vendor/marked.min.js"></script>
@@ -43,7 +44,11 @@
   window.setFontSize = function (px) { document.body.style.fontSize = px + "px"; };
   document.addEventListener("click", (e) => {
     const a = e.target.closest("a");
-    if (a && a.href) { e.preventDefault(); bridge({ action: "open", url: a.href }); }
+    if (!a) return;
+    const href = a.getAttribute("href") || "";
+    // 笔记里的“第 N 页”：跳回 PDF
+    if (href.startsWith("pr-page:")) { e.preventDefault(); bridge({ action: "page", href }); return; }
+    if (a.href) { e.preventDefault(); bridge({ action: "open", url: a.href }); }
   });
   bridge({ action: "ready" });
 </script>

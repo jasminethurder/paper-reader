@@ -59,6 +59,8 @@ struct GeneralSettings: View {
                     ForEach(ReadingMode.allCases) { Text($0.label).tag($0) }
                 }
                 Toggle("对照模式同步滚动", isOn: $model.settings.syncScroll)
+                Toggle("对照模式点击段落时定位另一侧", isOn: $model.settings.clickToLocate)
+                Toggle("在 PDF 中选中文字后自动翻译", isOn: $model.settings.translateOnSelect)
                 Toggle("PDF 夜间模式（反色）", isOn: $model.settings.pdfDarkMode)
             }
         }
@@ -149,8 +151,11 @@ struct TranslateSettings: View {
         @Bindable var model = model
         Form {
             Section("翻译") {
-                Stepper("并发数：\(model.settings.concurrency)", value: $model.settings.concurrency, in: 1...10)
-                Text("同时进行的翻译请求数。越大越快，但会更快消耗额度。一般论文约 3~6 分钟。")
+                Stepper("每篇的并发数：\(model.settings.concurrency)", value: $model.settings.concurrency, in: 1...10)
+                Text("一篇论文同时进行的翻译请求数。越大越快，但会更快消耗额度。一般论文约 3~6 分钟。")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                Stepper("同时翻译的论文：\(model.settings.maxConcurrentTranslations) 篇", value: $model.settings.maxConcurrentTranslations, in: 1...6)
+                Text("批量翻译或连续添加多篇论文时，超出的会排队依次进行。可在侧边栏底部的任务中心暂停或调整顺序。")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                 Toggle("先提取术语表，保证全文译名统一", isOn: $model.settings.useGlossary)
             }

@@ -242,12 +242,17 @@ struct MarkdownWebView: View {
     var markdown: String
     var streaming: Bool = false
     var fontSize: Double = 14
+    /// 网页发来的其他消息（例如笔记里点击页码链接）
+    var onMessage: (([String: Any]) -> Void)? = nil
     @State private var web = LazyWeb(page: "markdown.html")
     private var controller: WebController { web.controller }
 
     var body: some View {
         WebHost(controller: controller)
-            .onAppear { push() }
+            .onAppear {
+                if let onMessage { controller.onMessage = onMessage }
+                push()
+            }
             .onChange(of: markdown) { push() }
             .onChange(of: streaming) { push() }
             .onChange(of: fontSize) { controller.invoke("setFontSize", fontSize) }

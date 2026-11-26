@@ -149,3 +149,168 @@ struct MiscTests {
         #expect(!TranslationPipeline.isFatal(CodexError.stalled(240)))
     }
 }
+
+// MARK: - P1
+
+import PDFKit
+import CoreText
+
+/// 用 CoreText 生成一份测试 PDF：每页若干段文字，自上而下排列
+private func makePDF(_ pages: [[String]]) throws -> PDFDocument {
+    let data = NSMutableData()
+    var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+    let consumer = try #require(CGDataConsumer(data: data))
+    let ctx = try #require(CGContext(consumer: consumer, mediaBox: &box, nil))
+    let font = CTFontCreateWithName("Helvetica" as CFString, 11, nil)
+    for paras in pages {
+        ctx.beginPDFPage(nil)
+        var y: CGFloat = 740
+        for para in paras {
+            let attr = NSAttributedString(string: para, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font])
+            let fs = CTFramesetterCreateWithAttributedString(attr)
+            let size = CTFramesetterSuggestFrameSizeWithConstraints(fs, CFRange(), nil, CGSize(width: 500, height: 2000), nil)
+            let path = CGPath(rect: CGRect(x: 56, y: y - size.height - 2, width: 500, height: size.height + 2), transform: nil)
+            CTFrameDraw(CTFramesetterCreateFrame(fs, CFRange(), path, nil), ctx)
+            y -= size.height + 40
+        }
+        ctx.endPDFPage()
+    }
+    ctx.closePDF()
+    return try #require(PDFDocument(data: data as Data))
+}
+
+@Suite("对照模式段落对齐")
+struct AlignmentTests {
+    @Test("从 LaTeX 中取出用于定位的文字")
+    func needles() {
+        #expect(PDFAligner.needle("We study \\textbf{robust} learning [[M1]] in noisy settings.") == "westudyrobustlearning")
+        // 占位符、未知命令处断开，取第一段足够长的文字
+        #expect(PDFAligner.needle("[[M1]] Hi \\method{} we propose a new approach to sampling") == "weproposeanewapproachtosampling")
+        #expect(PDFAligner.needle("我们提出了一种新的采样方法，[[M1]] 并证明") == "我们提出了一种新的采样方法")
+        #expect(PDFAligner.needle("[[M1]] [[M2]]") == nil)
+    }
+
+    @Test("在两份分页不同的 PDF 之间找到对应段落，并按段落映射位置")
+    func alignAndMap() throws {
+        let en = [
+            "We study robust learning in noisy settings with many samples and few labels.",
+            "Our method combines contrastive pretraining with a calibrated classifier head.",
+            "Experiments on three benchmarks show consistent improvements over strong baselines.",
+            "We further analyze failure cases and discuss limitations of the approach.",
+        ]
+        let zh = [
+            "我们研究在样本众多而标签稀少的噪声环境中的鲁棒学习问题。",
+            "我们的方法将对比预训练与经过校准的分类头结合起来。",
+            "在三个基准上的实验表明该方法相对强基线有稳定的提升。",
+            "我们进一步分析失败案例，并讨论该方法的局限性。",
+        ]
+        let original = try makePDF([[en[0], en[1]], [en[2], en[3]]])
+        let translated = try makePDF([[zh[0]], [zh[1], zh[2]], [zh[3]]])
+        let pairs = (0..<4).map { PDFAligner.Pair(unit: $0 + 1, source: en[$0], translation: zh[$0]) }
+        let al = PDFAligner.align(original: original, translated: translated, pairs: pairs)
+        try #require(al.anchors.count == 4)
+        #expect(al.anchors.map(\.a.page) == [0, 0, 1, 1])
+        #expect(al.anchors.map(\.b.page) == [0, 1, 1, 2])
+        // 原文第 3 段的位置映射到中文第 3 段
+        let third = al.anchors[2]
+        #expect(abs(al.map(third.a.position, from: .a) - third.b.position) < 0.001)
+        #expect(abs(al.map(third.b.position, from: .b) - third.a.position) < 0.001)
+        // 映射单调、端点合理
+        #expect(al.map(0, from: .a) == 0)
+        var last = -1.0
+        for k in 0...40 {
+            let v = al.map(Double(k) / 20, from: .a)
+            #expect(v >= last)
+            last = v
+        }
+        #expect(last < Double(al.pageCountB))
+        // 点击原文第 2 段中间：对应锚点是第 2 段
+        let second = al.anchors[1].a
+        #expect(al.anchor(containingPage: second.page, offset: second.offset + 0.01, x: 0.5, side: .a)?.unit == 2)
+    }
+
+    @Test("双栏：滚动只用纵向单调的锚点，点击按“页 → 栏 → 位置”的阅读顺序定位")
+    func twoColumn() {
+        func spot(_ page: Int, _ y: Double, _ x: Double) -> PDFAlignment.Spot { .init(page: page, offset: y, x: x, location: 0, length: 1) }
+        // 左栏 3 段、右栏 2 段（右栏的开头在纵向上“回跳”）
+        let anchors: [PDFAlignment.Anchor] = [
+            .init(unit: 1, a: spot(0, 0.1, 0.1), b: spot(0, 0.1, 0.1)),
+            .init(unit: 2, a: spot(0, 0.4, 0.1), b: spot(0, 0.5, 0.1)),
+            .init(unit: 3, a: spot(0, 0.7, 0.1), b: spot(1, 0.1, 0.1)),
+            .init(unit: 4, a: spot(0, 0.15, 0.55), b: spot(1, 0.4, 0.1)),
+            .init(unit: 5, a: spot(0, 0.6, 0.55), b: spot(1, 0.8, 0.1)),
+        ]
+        let al = PDFAlignment(anchors: anchors, pageCountA: 1, pageCountB: 2)
+        let chainA = al.scrollAnchors.map(\.a.position)
+        #expect(chainA == chainA.sorted())
+        #expect(al.scrollAnchors.count >= 3)
+        // 点在右栏中部 → 第 4 段；点在左栏底部 → 第 3 段
+        #expect(al.anchor(containingPage: 0, offset: 0.3, x: 0.7, side: .a)?.unit == 4)
+        #expect(al.anchor(containingPage: 0, offset: 0.8, x: 0.2, side: .a)?.unit == 3)
+        // 在中文 PDF（单栏）第 2 页中部 → 第 4 段
+        #expect(al.anchor(containingPage: 1, offset: 0.5, x: 0.9, side: .b)?.unit == 4)
+    }
+}
+
+@Suite("筛选与智能分类")
+struct FilterTests {
+    func paper(year: Int?, status: ReadingStatus = .unread, translated: Bool = false, rating: Int = 0, starred: Bool = false) -> Paper {
+        var p = Paper(id: UUID().uuidString, origin: .local, title: "t")
+        if let year { p.published = Calendar(identifier: .gregorian).date(from: DateComponents(year: year, month: 6, day: 1)) }
+        p.status = status
+        p.translation.status = translated ? .done : .none
+        p.rating = rating
+        p.starred = starred
+        return p
+    }
+
+    @Test("各项条件")
+    func matches() {
+        var f = PaperFilter()
+        #expect(f.isEmpty && f.matches(paper(year: nil)))
+        f.yearFrom = 2023
+        #expect(!f.matches(paper(year: 2022)) && f.matches(paper(year: 2024)) && !f.matches(paper(year: nil)))
+        f.yearTo = 2024
+        #expect(!f.matches(paper(year: 2025)))
+        f = PaperFilter()
+        f.statuses = [.reading, .finished]
+        #expect(!f.matches(paper(year: nil)) && f.matches(paper(year: nil, status: .reading)))
+        f = PaperFilter()
+        f.translated = .no
+        #expect(f.matches(paper(year: nil)) && !f.matches(paper(year: nil, translated: true)))
+        f = PaperFilter()
+        f.minRating = 4
+        f.starredOnly = true
+        #expect(!f.matches(paper(year: nil, rating: 5)) && f.matches(paper(year: nil, rating: 4, starred: true)))
+        #expect(f.summary == ["4 星以上", "收藏"])
+    }
+
+    @Test("智能分类：搜索词 + 筛选，旧数据缺字段也能读")
+    func smart() throws {
+        var f = PaperFilter()
+        f.translated = .yes
+        let sc = SmartCollection(name: "s", query: "diffusion  model", filter: f)
+        var p = paper(year: 2024, translated: true)
+        p.title = "Diffusion Model Distillation"
+        #expect(sc.matches(p, blob: p.searchBlob))
+        p.translation.status = .none
+        #expect(!sc.matches(p, blob: p.searchBlob))
+        let decoded = try JSONDecoder().decode(LibraryIndex.self, from: Data(#"{"version":1,"collections":[],"smartCollections":[{"name":"x"}]}"#.utf8))
+        #expect(decoded.smartCollections.first?.name == "x")
+        #expect(decoded.smartCollections.first?.filter.isEmpty == true)
+    }
+}
+
+@Suite("笔记页码链接")
+struct NoteLinkTests {
+    @Test("“第 N 页”变成链接，代码块里不变")
+    func linkify() {
+        let md = "> 摘录\n> —— 第 3 页\n\n（第 12 页（中文 PDF））\n```\n第 5 页\n```"
+        let out = NoteLinks.linkify(md)
+        #expect(out.contains("[第 3 页](pr-page:original:3)"))
+        #expect(out.contains("[第 12 页（中文 PDF）](pr-page:translated:12)"))
+        #expect(out.contains("```\n第 5 页\n```"))
+        #expect(NoteLinks.parse("pr-page:translated:12")! == ("translated", 12))
+        #expect(NoteLinks.parse("pr-page:original:0") == nil)
+    }
+}

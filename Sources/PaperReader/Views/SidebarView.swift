@@ -6,6 +6,7 @@ struct SidebarView: View {
     @State private var editing: PaperCollection?
     @State private var creating = false
     @State private var renamingTag: String?
+    @State private var renamingSmart: SmartCollection?
 
     var body: some View {
         @Bindable var model = model
@@ -36,6 +37,30 @@ struct SidebarView: View {
                     Button { creating = true } label: { Image(systemName: "plus") }
                         .buttonStyle(.borderless)
                         .help("新建分类")
+                }
+            }
+            if !model.index.smartCollections.isEmpty {
+                Section("智能分类") {
+                    ForEach(model.index.smartCollections) { sc in
+                        Label(sc.name, systemImage: sc.icon)
+                            .badge(counts[.smart(sc.id)])
+                            .tag(SidebarItem.smart(sc.id))
+                            .help(smartHelp(sc))
+                            .contextMenu {
+                                Button("重命名…") { renamingSmart = sc }
+                                Button("用当前搜索与筛选更新") {
+                                    var u = sc
+                                    u.query = model.searchText
+                                    u.filter = model.filter
+                                    model.updateSmartCollection(u)
+                                    model.searchText = ""
+                                    model.filter = PaperFilter()
+                                }
+                                .disabled(model.searchText.trimmingCharacters(in: .whitespaces).isEmpty && model.filter.isEmpty)
+                                Divider()
+                                Button("删除智能分类", role: .destructive) { model.deleteSmartCollection(sc.id) }
+                            }
+                    }
                 }
             }
             if !tags.isEmpty {
@@ -79,6 +104,18 @@ struct SidebarView: View {
         .sheet(item: Binding(get: { renamingTag.map { IdentifiedString(value: $0) } }, set: { renamingTag = $0?.value })) { t in
             RenameSheet(title: "重命名标签", initial: t.value) { model.renameTag(t.value, to: $0) }
         }
+        .sheet(item: $renamingSmart) { sc in
+            RenameSheet(title: "重命名智能分类", initial: sc.name) { name in
+                var u = sc
+                u.name = name.trimmingCharacters(in: .whitespaces).isEmpty ? sc.name : name
+                model.updateSmartCollection(u)
+            }
+        }
+    }
+
+    func smartHelp(_ sc: SmartCollection) -> String {
+        let parts = (sc.query.trimmingCharacters(in: .whitespaces).isEmpty ? [] : ["搜索“\(sc.query)”"]) + sc.filter.summary
+        return parts.isEmpty ? "全部论文" : parts.joined(separator: " · ")
     }
 
     func row(_ item: SidebarItem, _ title: String, _ symbol: String, _ counts: SidebarCounts) -> some View {
@@ -118,17 +155,24 @@ struct SidebarFooter: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            if !model.activeJobs.isEmpty {
+            if !model.activeJobs.isEmpty || !model.translationQueue.isEmpty || !model.failures.isEmpty {
                 Button { showJobs.toggle() } label: {
                     HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text("\(model.activeJobs.count) 个任务进行中").font(.system(size: 11.5))
+                        if !model.activeJobs.isEmpty {
+                            ProgressView().controlSize(.mini)
+                        } else if !model.failures.isEmpty {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.system(size: 10))
+                        } else {
+                            Image(systemName: model.queuePaused ? "pause.circle" : "hourglass").font(.system(size: 10))
+                        }
+                        Text(footerSummary).font(.system(size: 11.5)).lineLimit(1)
                         Spacer()
                         Image(systemName: "chevron.up").font(.system(size: 9))
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help("任务中心")
                 .popover(isPresented: $showJobs, arrowEdge: .trailing) { JobsPopover().environment(model) }
             }
             HStack(spacing: 6) {
@@ -151,6 +195,14 @@ struct SidebarFooter: View {
         .background(.bar)
     }
 
+    var footerSummary: String {
+        var parts: [String] = []
+        if !model.activeJobs.isEmpty { parts.append("\(model.activeJobs.count) 个进行中") }
+        if !model.translationQueue.isEmpty { parts.append("\(model.translationQueue.count) 篇排队" + (model.queuePaused ? "（已暂停）" : "")) }
+        if !model.failures.isEmpty { parts.append("\(model.failures.count) 个失败") }
+        return parts.joined(separator: " · ")
+    }
+
     var statusColor: Color {
         switch model.codexState {
         case .ready: return .green
@@ -169,27 +221,109 @@ struct SidebarFooter: View {
     }
 }
 
+/// 任务中心：进行中、排队、失败
 struct JobsPopover: View {
     @Environment(AppModel.self) private var model
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("进行中的任务").font(.headline)
-            ForEach(model.activeJobs) { j in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Image(systemName: j.kind.symbol).foregroundStyle(Palette.accent)
-                        Text(model.paper(j.paperId)?.displayTitle ?? j.paperId).lineLimit(1).font(.system(size: 12, weight: .medium))
-                        Spacer()
-                        Button { model.cancelJob(j.paperId, j.kind) } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.borderless).foregroundStyle(.secondary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if !model.activeJobs.isEmpty {
+                    section("进行中")
+                    ForEach(model.activeJobs) { j in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Image(systemName: j.kind.symbol).foregroundStyle(Palette.accent)
+                                title(j.paperId)
+                                Spacer()
+                                Button { model.cancelJob(j.paperId, j.kind) } label: { Image(systemName: "xmark.circle.fill") }
+                                    .buttonStyle(.borderless).foregroundStyle(.secondary).help("取消")
+                            }
+                            if j.progress >= 0 { ProgressView(value: j.progress) } else { ProgressView().progressViewStyle(.linear) }
+                            Text([j.stage, j.detail].compactMap { $0 }.joined(separator: " · ")).font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
                     }
-                    if j.progress >= 0 { ProgressView(value: j.progress) } else { ProgressView().progressViewStyle(.linear) }
-                    Text([j.stage, j.detail].compactMap { $0 }.joined(separator: " · ")).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                if !model.translationQueue.isEmpty || model.queuePaused {
+                    HStack {
+                        section(model.queuePaused ? "翻译队列（已暂停）" : "翻译队列")
+                        Spacer()
+                        if model.queuePaused {
+                            Button("继续") { model.resumeQueue() }
+                        } else {
+                            Menu("暂停") {
+                                Button("暂停（正在翻译的继续完成）") { model.pauseQueue(interrupt: false) }
+                                Button("暂停并中断正在翻译的") { model.pauseQueue(interrupt: true) }
+                            }
+                            .fixedSize()
+                        }
+                    }
+                    .controlSize(.small)
+                    if model.translationQueue.isEmpty {
+                        Text("队列为空").font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(model.translationQueue.enumerated()), id: \.element.id) { k, q in
+                        HStack(spacing: 6) {
+                            Text("\(k + 1)").font(.system(size: 10.5).monospacedDigit()).foregroundStyle(.tertiary).frame(width: 16)
+                            title(q.paperId)
+                            if q.fresh { Text("重译").font(.system(size: 10)).foregroundStyle(.secondary) }
+                            Spacer()
+                            Menu {
+                                Button("立即开始") { model.startQueuedNow(q.paperId) }
+                                Button("移到最前") { model.moveToFront(q.paperId) }.disabled(k == 0)
+                                Divider()
+                                Button("移出队列") { model.dequeue(q.paperId) }
+                            } label: { Image(systemName: "ellipsis.circle") }
+                            .menuStyle(.borderlessButton).fixedSize()
+                        }
+                    }
+                    Text("同时最多翻译 \(model.settings.maxConcurrentTranslations) 篇，可在设置 → 翻译中调整").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                }
+                if !model.failures.isEmpty {
+                    HStack {
+                        section("最近失败")
+                        Spacer()
+                        Button("全部重试") { for f in model.failures where f.retry != nil { model.retry(f) } }
+                        Button("清除") { model.clearFailures() }
+                    }
+                    .controlSize(.small)
+                    ForEach(model.failures) { f in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Image(systemName: f.kind.symbol).foregroundStyle(.orange)
+                                title(f.paperId)
+                                Spacer()
+                                if f.retry != nil {
+                                    Button("重试") { model.retry(f) }.controlSize(.small)
+                                }
+                            }
+                            Text("\(f.label)失败 · \(f.date.relativeString)：\(f.message)")
+                                .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(4).textSelection(.enabled)
+                                .contextMenu { Button("复制错误信息") { copyToPasteboard(f.message) } }
+                        }
+                    }
+                }
+                if model.activeJobs.isEmpty && model.translationQueue.isEmpty && model.failures.isEmpty && !model.queuePaused {
+                    Text("没有任务").foregroundStyle(.secondary)
                 }
             }
+            .padding(14)
         }
-        .padding(14)
-        .frame(width: 340)
+        .frame(width: 360)
+        .frame(maxHeight: 520)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    func section(_ t: String) -> some View {
+        Text(t).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+    }
+
+    func title(_ pid: String) -> some View {
+        Button { model.selection = [pid] } label: {
+            Text(model.paper(pid)?.displayTitle ?? pid).lineLimit(1).font(.system(size: 12, weight: .medium))
+        }
+        .buttonStyle(.plain)
+        .help("在列表中选中")
     }
 }
 

@@ -8,6 +8,8 @@ enum SidebarItem: Hashable {
     case status(ReadingStatus)
     case collection(String)
     case tag(String)
+    /// 智能分类（保存的搜索 + 筛选）
+    case smart(String)
 }
 
 enum PaperSort: String, CaseIterable, Identifiable {
@@ -70,6 +72,7 @@ struct SidebarCounts {
     var status: [ReadingStatus: Int] = [:]
     var collection: [String: Int] = [:]
     var tag: [String: Int] = [:]
+    var smart: [String: Int] = [:]
 
     subscript(_ item: SidebarItem) -> Int {
         switch item {
@@ -80,8 +83,30 @@ struct SidebarCounts {
         case .status(let s): return status[s] ?? 0
         case .collection(let c): return collection[c] ?? 0
         case .tag(let t): return tag[t] ?? 0
+        case .smart(let s): return smart[s] ?? 0
         }
     }
+}
+
+/// 排队等待翻译的论文
+struct QueuedTranslation: Identifiable, Equatable {
+    var id: String { paperId }
+    let paperId: String
+    var fresh: Bool
+}
+
+/// 失败的任务记录（任务中心里可以一键重试）
+struct JobFailure: Identifiable, Equatable {
+    let id = UUID()
+    let paperId: String
+    let kind: JobKind
+    /// 任务名称（例如“翻译”“重新编译”），同名的任务成功后清除这条记录
+    let label: String
+    let message: String
+    let date = Date()
+    /// 重试时执行的操作（nil 表示不能重试）
+    let retry: (() -> Void)?
+    static func == (a: JobFailure, b: JobFailure) -> Bool { a.id == b.id }
 }
 
 /// 合并高频的进度上报，最多每 0.12 秒刷新一次界面（最后一次总会送达）
@@ -132,9 +157,14 @@ struct Toast: Identifiable, Equatable {
     let id = UUID()
     var message: String
     var isError: Bool = false
+    /// 完整的错误信息（“详情”里显示）
+    var detail: String? = nil
     var actionLabel: String? = nil
     var action: (() -> Void)? = nil
-    static func == (a: Toast, b: Toast) -> Bool { a.id == b.id }
+    var deadline = Date()
+    /// 正在看详情时不自动消失
+    var pinned = false
+    static func == (a: Toast, b: Toast) -> Bool { a.id == b.id && a.deadline == b.deadline && a.pinned == b.pinned }
 }
 
 enum CodexState: Equatable {
@@ -198,6 +228,18 @@ final class AppModel {
     var rateLimit: CodexRateLimit?
     var toolchain = TeXToolchain()
     var toasts: [Toast] = []
+    /// 鼠标停在提示上时暂停计时
+    @ObservationIgnored private var toastHovered = false
+    @ObservationIgnored private var toastTicker: Task<Void, Never>?
+    /// 翻译队列：超过同时翻译篇数时在这里排队
+    var translationQueue: [QueuedTranslation] = []
+    var queuePaused = false
+    /// 因暂停队列而中断、需要放回队列的论文
+    @ObservationIgnored private var requeueOnCancel: Set<String> = []
+    /// 最近失败的任务
+    var failures: [JobFailure] = []
+    /// 列表筛选条件
+    var filter = PaperFilter()
     var libraryLoaded = false
     /// 待确认删除的论文
     var pendingDelete: Set<String>?
@@ -287,6 +329,7 @@ final class AppModel {
         do {
             models = try await CodexService.shared.listModels(refresh: true)
             codexState = .ready(v)
+            pumpQueue()
             rateLimit = await CodexService.shared.rateLimit()
         } catch {
             codexState = .error(error.localizedDescription)
@@ -320,6 +363,7 @@ final class AppModel {
                 await refreshCodex()
             }
         }
+        if settings.maxConcurrentTranslations != old.maxConcurrentTranslations { pumpQueue() }
     }
 
     // MARK: 文献库
@@ -423,10 +467,14 @@ final class AppModel {
         case .status(let s): list = list.filter { $0.status == s }
         case .collection(let c): list = list.filter { $0.collections.contains(c) }
         case .tag(let t): list = list.filter { $0.tags.contains(t) }
+        case .smart(let id):
+            if let sc = index.smartCollections.first(where: { $0.id == id }) {
+                list = list.filter { sc.matches($0, blob: searchBlob($0)) }
+            }
         }
-        let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
-        if !q.isEmpty {
-            let terms = q.split(separator: " ").map(String.init)
+        if !filter.isEmpty { list = list.filter { filter.matches($0) } }
+        let terms = PaperSearch.terms(searchText)
+        if !terms.isEmpty {
             list = list.filter { p in
                 let blob = searchBlob(p)
                 return terms.allSatisfy { blob.contains($0) }
@@ -463,7 +511,36 @@ final class AppModel {
             for col in p.collections { c.collection[col, default: 0] += 1 }
             for t in p.tags { c.tag[t, default: 0] += 1 }
         }
+        for sc in index.smartCollections {
+            c.smart[sc.id] = papers.reduce(0) { $0 + (sc.matches($1, blob: searchBlob($1)) ? 1 : 0) }
+        }
         return c
+    }
+
+    /// 文献库中出现过的年份（筛选用）
+    var availableYears: [Int] { Array(Set(papers.compactMap(\.year))).sorted(by: >) }
+
+    // MARK: 智能分类
+
+    func addSmartCollection(name: String, query: String, filter: PaperFilter) {
+        let sc = SmartCollection(name: name, query: query, filter: filter)
+        index.smartCollections.append(sc)
+        store.saveIndex(index)
+        sidebar = .smart(sc.id)
+        searchText = ""
+        self.filter = PaperFilter()
+    }
+
+    func updateSmartCollection(_ sc: SmartCollection) {
+        guard let i = index.smartCollections.firstIndex(where: { $0.id == sc.id }) else { return }
+        index.smartCollections[i] = sc
+        store.saveIndex(index)
+    }
+
+    func deleteSmartCollection(_ id: String) {
+        index.smartCollections.removeAll { $0.id == id }
+        store.saveIndex(index)
+        if sidebar == .smart(id) { sidebar = .all }
     }
 
     func count(for item: SidebarItem) -> Int { sidebarCounts()[item] }
@@ -556,6 +633,8 @@ final class AppModel {
             annotationStores = annotationStores.filter { !$0.key.hasPrefix(id + "/") }
         }
         papers.removeAll { ids.contains($0.id) }
+        translationQueue.removeAll { ids.contains($0.paperId) }
+        failures.removeAll { ids.contains($0.paperId) }
         selection.subtract(ids)
         let msg = ids.count == 1 ? "已移到废纸篓" : "已将 \(ids.count) 篇论文移到废纸篓"
         toast(msg, actionLabel: trashed.isEmpty ? nil : "撤销") { [weak self] in
@@ -583,18 +662,58 @@ final class AppModel {
 
     // MARK: 提示
 
-    func toast(_ message: String, error: Bool = false, actionLabel: String? = nil, action: (() -> Void)? = nil) {
-        let t = Toast(message: message, isError: error, actionLabel: actionLabel, action: action)
-        withAnimation(.snappy) { toasts.append(t) }
-        Task {
-            let seconds: UInt64 = actionLabel != nil ? 9 : (error ? 6 : 3)
-            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
-            withAnimation(.snappy) { toasts.removeAll { $0.id == t.id } }
+    func toast(_ message: String, error: Bool = false, detail: String? = nil, actionLabel: String? = nil, action: (() -> Void)? = nil) {
+        let seconds: TimeInterval = actionLabel != nil ? 9 : (error ? 10 : 3)
+        let t = Toast(message: message, isError: error, detail: detail, actionLabel: actionLabel, action: action,
+                      deadline: Date().addingTimeInterval(seconds))
+        withAnimation(.snappy) {
+            toasts.append(t)
+            // 最多同时显示 5 条，先挤掉最早的普通提示
+            while toasts.count > 5 {
+                if let i = toasts.firstIndex(where: { !$0.isError && $0.action == nil }) { toasts.remove(at: i) } else { toasts.removeFirst() }
+            }
         }
+        startToastTicker()
     }
 
     func dismissToast(_ id: UUID) {
         withAnimation(.snappy) { toasts.removeAll { $0.id == id } }
+    }
+
+    /// 打开“详情”时固定这条提示，关闭详情后再多留一会儿
+    func setToastPinned(_ id: UUID, _ pinned: Bool) {
+        guard let i = toasts.firstIndex(where: { $0.id == id }) else { return }
+        toasts[i].pinned = pinned
+        if !pinned { toasts[i].deadline = max(toasts[i].deadline, Date().addingTimeInterval(2.5)) }
+    }
+
+    /// 鼠标停在提示上时暂停消失；移开后再多留一会儿
+    func setToastHovered(_ hovered: Bool) {
+        toastHovered = hovered
+        guard !hovered else { return }
+        let minimum = Date().addingTimeInterval(2.5)
+        for i in toasts.indices where toasts[i].deadline < minimum { toasts[i].deadline = minimum }
+    }
+
+    private func startToastTicker() {
+        guard toastTicker == nil else { return }
+        toastTicker = Task { [weak self] in
+            while true {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let self else { return }
+                if self.toasts.isEmpty {
+                    // 提示全部消失时复位悬停状态（窗口关闭时可能收不到“鼠标离开”）
+                    self.toastHovered = false
+                    self.toastTicker = nil
+                    return
+                }
+                guard !self.toastHovered else { continue }
+                let now = Date()
+                if self.toasts.contains(where: { !$0.pinned && $0.deadline <= now }) {
+                    withAnimation(.snappy) { self.toasts.removeAll { !$0.pinned && $0.deadline <= now } }
+                }
+            }
+        }
     }
 
     // MARK: 剪贴板检测
@@ -619,8 +738,13 @@ final class AppModel {
     func isRunning(_ id: String, _ kind: JobKind) -> Bool { jobs["\(id)/\(kind.rawValue)"] != nil }
     var activeJobs: [JobState] { jobs.values.sorted { $0.startedAt < $1.startedAt } }
 
-    func runJob(_ id: String, _ kind: JobKind, _ body: @escaping @MainActor (JobReporter) async throws -> Void) {
+    /// - Parameters:
+    ///   - label: 任务名称（失败记录、提示里显示），默认用任务类型的名称
+    ///   - retry: 失败后“重试”执行的操作，默认按任务类型重新执行
+    func runJob(_ id: String, _ kind: JobKind, label: String? = nil, retry: (() -> Void)? = nil,
+                _ body: @escaping @MainActor (JobReporter) async throws -> Void) {
         let key = "\(id)/\(kind.rawValue)"
+        let label = label ?? kind.label
         guard tasks[key] == nil else { return }
         let state = JobState(paperId: id, kind: kind, stage: "准备中…", progress: -1)
         jobs[key] = state
@@ -637,13 +761,108 @@ final class AppModel {
         tasks[key] = Task { [weak self] in
             do {
                 try await body(reporter)
+                self?.failures.removeAll { $0.paperId == id && $0.label == label }
             } catch is CancellationError {
             } catch CodexError.cancelled {
             } catch {
-                self?.toast("\(kind.label)失败：\(error.localizedDescription)", error: true)
+                self?.recordFailure(id, kind, label: label, retry: retry, error)
             }
             self?.jobs[key] = nil
             self?.tasks[key] = nil
+            if kind == .translate {
+                // 不管任务怎样结束，都清掉“暂停时放回队列”的标记，免得以后手动取消时被误当成暂停
+                self?.requeueOnCancel.remove(id)
+                self?.pumpQueue()
+            }
+        }
+    }
+
+    private func recordFailure(_ id: String, _ kind: JobKind, label: String, retry: (() -> Void)?, _ error: Error) {
+        let message = error.localizedDescription
+        let action = retry ?? defaultRetry(id, kind)
+        failures.removeAll { $0.paperId == id && $0.label == label }
+        failures.insert(JobFailure(paperId: id, kind: kind, label: label, message: message, retry: action), at: 0)
+        if failures.count > 30 { failures.removeLast(failures.count - 30) }
+        let title = paper(id)?.displayTitle ?? id
+        let failureId = failures[0].id
+        toast("\(label)失败：\(message.prefix(120))", error: true,
+              detail: "论文：\(title)\n任务：\(label)\n\n\(message)",
+              actionLabel: action != nil ? "重试" : nil) { [weak self] in
+            guard let self, let f = self.failures.first(where: { $0.id == failureId }) else { action?(); return }
+            self.retry(f)
+        }
+    }
+
+    private func defaultRetry(_ id: String, _ kind: JobKind) -> (() -> Void)? {
+        switch kind {
+        case .download: return paper(id)?.arxiv != nil ? { [weak self] in self?.download(id) } : nil
+        case .translate: return { [weak self] in self?.translate(id) }
+        case .summary: return { [weak self] in self?.summarize(id) }
+        case .brief: return { [weak self] in self?.summarizeBrief(id) }
+        }
+    }
+
+    /// 重新执行失败的任务
+    func retry(_ f: JobFailure) {
+        failures.removeAll { $0.id == f.id }
+        f.retry?()
+    }
+
+    func clearFailures() { failures = [] }
+
+    // MARK: 翻译队列
+
+    /// 正在进行的翻译类任务数
+    var runningTranslations: Int { jobs.values.filter { $0.kind == .translate }.count }
+
+    /// 在队列中的位置（从 1 开始）
+    func queuePosition(_ pid: String) -> Int? {
+        translationQueue.firstIndex { $0.paperId == pid }.map { $0 + 1 }
+    }
+
+    func dequeue(_ pid: String) {
+        translationQueue.removeAll { $0.paperId == pid }
+    }
+
+    func moveToFront(_ pid: String) {
+        guard let i = translationQueue.firstIndex(where: { $0.paperId == pid }), i > 0 else { return }
+        let q = translationQueue.remove(at: i)
+        translationQueue.insert(q, at: 0)
+    }
+
+    /// 不受同时翻译篇数限制，马上开始
+    func startQueuedNow(_ pid: String) {
+        guard let i = translationQueue.firstIndex(where: { $0.paperId == pid }) else { return }
+        guard codexState.isReady else {
+            toast("Codex 未就绪：请先安装并登录 Codex CLI（设置 → Codex）", error: true)
+            return
+        }
+        let q = translationQueue.remove(at: i)
+        startTranslation(q.paperId, fresh: q.fresh)
+    }
+
+    /// 暂停队列：不再开始新的翻译；interrupt 为 true 时中断正在翻译的论文并放回队首（已译段落会保留）
+    func pauseQueue(interrupt: Bool) {
+        queuePaused = true
+        guard interrupt else { return }
+        for j in jobs.values where j.kind == .translate && paper(j.paperId)?.translation.status == .running {
+            requeueOnCancel.insert(j.paperId)
+            cancelJob(j.paperId, .translate)
+        }
+    }
+
+    func resumeQueue() {
+        queuePaused = false
+        pumpQueue()
+    }
+
+    func pumpQueue() {
+        // Codex 暂时不可用（例如正在重新检测）时先不出队，等它就绪后再继续，免得整个队列被清空
+        guard !queuePaused, codexState.isReady else { return }
+        while runningTranslations < max(1, settings.maxConcurrentTranslations), !translationQueue.isEmpty {
+            let q = translationQueue.removeFirst()
+            guard paper(q.paperId) != nil, !isRunning(q.paperId, .translate) else { continue }
+            startTranslation(q.paperId, fresh: q.fresh)
         }
     }
 
@@ -922,6 +1141,7 @@ final class AppModel {
         return cfg
     }
 
+    /// 翻译一篇论文：同时翻译的篇数已满（或队列已暂停）时加入队列
     func translate(_ pid: String, fresh: Bool = false) {
         guard let p = paper(pid) else { return }
         guard codexState.isReady else {
@@ -930,6 +1150,24 @@ final class AppModel {
         }
         guard FileManager.default.fileExists(atPath: files(pid).originalPDF.path) || p.hasSource else {
             toast("论文还没有下载完成", error: true)
+            return
+        }
+        guard !isRunning(pid, .translate) else { return }
+        if let i = translationQueue.firstIndex(where: { $0.paperId == pid }) {
+            if fresh { translationQueue[i].fresh = true }
+            return
+        }
+        if queuePaused || runningTranslations >= max(1, settings.maxConcurrentTranslations) {
+            translationQueue.append(QueuedTranslation(paperId: pid, fresh: fresh))
+        } else {
+            startTranslation(pid, fresh: fresh)
+        }
+    }
+
+    private func startTranslation(_ pid: String, fresh: Bool) {
+        guard let p = paper(pid), !isRunning(pid, .translate) else { return }
+        guard codexState.isReady else {
+            toast("Codex 未就绪：请先安装并登录 Codex CLI（设置 → Codex）", error: true)
             return
         }
         let files = files(pid)
@@ -985,10 +1223,13 @@ final class AppModel {
                 await self.refreshRateLimit()
             } catch {
                 let cancelled = error is CancellationError || (error as? CodexError).map { if case .cancelled = $0 { return true }; return false } ?? false
+                // 暂停队列时中断的：放回队首，下次继续
+                let requeue = cancelled && self.requeueOnCancel.remove(pid) != nil
+                if requeue { self.translationQueue.insert(QueuedTranslation(paperId: pid, fresh: false), at: 0) }
                 self.update(pid) { q in
                     q.translation.status = cancelled ? .cancelled : .failed
-                    q.translation.error = cancelled ? "已取消（已翻译的段落会保留，下次继续）" : error.localizedDescription
-                    q.translation.stage = cancelled ? "已取消" : "失败"
+                    q.translation.error = requeue ? "队列已暂停（已翻译的段落会保留）" : (cancelled ? "已取消（已翻译的段落会保留，下次继续）" : error.localizedDescription)
+                    q.translation.stage = requeue ? "已暂停" : (cancelled ? "已取消" : "失败")
                 }
                 if !cancelled { throw error }
             }
@@ -1000,7 +1241,7 @@ final class AppModel {
         let files = files(pid)
         let ctx = paperContext(p)
         let cfg = pipelineConfig(fresh: false)
-        runJob(pid, .translate) { [weak self] rep in
+        runJob(pid, .translate, label: "重新编译", retry: { [weak self] in self?.recompile(pid) }) { [weak self] rep in
             guard let self else { return }
             let pipeline = TranslationPipeline(files: files, ctx: ctx, config: cfg, makeTranslator: { _ in FakeUnitTranslator() }) { pr in
                 rep.report(pr.stage, pr.fraction, nil)
@@ -1029,7 +1270,7 @@ final class AppModel {
         let errors = LatexCompiler.parseErrors(log, mainName: project.mainName).prefix(12).map(\.message).joined(separator: "\n")
         let engine = paper(pid)?.translation.engine ?? "xelatex"
         let model = settings.chatModel.isEmpty ? nil : settings.chatModel
-        runJob(pid, .translate) { [weak self] rep in
+        runJob(pid, .translate, label: "修复编译", retry: { [weak self] in self?.aiFixCompile(pid) }) { [weak self] rep in
             guard let self else { return }
             rep.report("Codex 正在修复编译错误…", -1, nil)
             var opts = CodexThreadOptions(model: model, baseInstructions: nil, developerInstructions: nil, lean: false)

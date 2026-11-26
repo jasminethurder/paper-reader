@@ -34,6 +34,9 @@ struct BilingualView: View {
     @State private var loadedToken = ""
     @State private var rendered = false
     @State private var pendingJump: BilingualJump?
+    /// 最近一次报告的阅读位置（离开时写入论文信息）
+    @State private var position = BilingualPosition()
+    @State private var restored = false
 
     var store: AnnotationStore { model.annotationStore(for: paperId, doc: "bilingual") }
 
@@ -62,6 +65,15 @@ struct BilingualView: View {
             WebHost(controller: web.controller)
         }
         .onAppear { setup(); load() }
+        .onDisappear { savePosition() }
+        .onReceive(NotificationCenter.default.publisher(for: .saveReaderState)) { _ in savePosition() }
+        .task(id: paperId) {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                if Task.isCancelled { break }
+                savePosition()
+            }
+        }
         .onChange(of: token) { load() }
         .onChange(of: layout) { web.controller.invoke("setOptions", ["layout": layout.rawValue]) }
         .onChange(of: store.revision) { pushHighlights() }
@@ -76,7 +88,21 @@ struct BilingualView: View {
             case "rendered":
                 rendered = true
                 pushHighlights()
-                if let j = pendingJump ?? jump { perform(j) }
+                if let j = pendingJump ?? jump {
+                    perform(j)
+                } else if !restored, let saved = model.paper(pid)?.bilingualAnchor {
+                    // 回到上次读到的位置
+                    let parts = saved.split(separator: "|", maxSplits: 1)
+                    if let key = parts.first {
+                        web.controller.invoke("restorePosition", String(key), parts.count > 1 ? Double(parts[1]) ?? 0 : 0)
+                    }
+                }
+                restored = true
+            case "position":
+                if let key = msg["key"] as? String {
+                    position.anchor = "\(key)|\(msg["ratio"] as? Double ?? 0)"
+                    position.progress = msg["progress"] as? Double
+                }
             case "copy":
                 if let t = msg["text"] as? String { copyToPasteboard(t); model.toast("已复制") }
             case "ask":
@@ -98,10 +124,20 @@ struct BilingualView: View {
                     store.update(a)
                 }
             case "note":
-                if let id = msg["id"] as? String, var a = store.items.first(where: { $0.id == id }),
-                   let note = promptNote(a.note, context: a.text) {
-                    a.note = note
-                    store.update(a)
+                guard let id = msg["id"] as? String, let a = store.items.first(where: { $0.id == id }) else { return }
+                let webView = web.controller.webView
+                var rect = NSRect(x: webView.bounds.midX, y: webView.bounds.midY, width: 1, height: 1)
+                if let r = msg["rect"] as? [String: Any], let x = r["x"] as? Double, let y = r["y"] as? Double,
+                   let w = r["w"] as? Double, let h = r["h"] as? Double {
+                    let z = webView.pageZoom * webView.magnification
+                    let top = CGFloat(y) * z
+                    rect = NSRect(x: CGFloat(x) * z, y: webView.isFlipped ? top : webView.bounds.height - top - CGFloat(h) * z,
+                                  width: max(1, CGFloat(w) * z), height: max(1, CGFloat(h) * z))
+                }
+                NotePopover.show(initial: a.note, context: a.text, relativeTo: rect, of: webView) { note in
+                    guard var cur = store.items.first(where: { $0.id == id }) else { return }
+                    cur.note = note
+                    store.update(cur)
                 }
             default: break
             }
@@ -129,6 +165,15 @@ struct BilingualView: View {
         }
     }
 
+    func savePosition() {
+        guard let anchor = position.anchor else { return }
+        let progress = position.progress
+        model.update(paperId) { p in
+            p.bilingualAnchor = anchor
+            if let progress { p.readProgress = (progress * 1000).rounded() / 1000 }
+        }
+    }
+
     func pushHighlights() {
         guard rendered else { return }
         let list: [[String: Any]] = store.items.compactMap { a in
@@ -148,4 +193,10 @@ struct BilingualView: View {
         model.settings.bilingualFontSize = min(26, max(12, model.settings.bilingualFontSize + delta))
         web.controller.invoke("setOptions", ["fontSize": Int(model.settings.bilingualFontSize)])
     }
+}
+
+/// 双语视图的阅读位置（引用类型：网页消息回调里修改，不触发界面刷新）
+final class BilingualPosition {
+    var anchor: String?
+    var progress: Double?
 }

@@ -59,31 +59,82 @@ struct ToastStack: View {
     var body: some View {
         VStack(spacing: 8) {
             ForEach(model.toasts) { t in
-                HStack(spacing: 8) {
-                    Image(systemName: t.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(t.isError ? .orange : .green)
-                    Text(t.message).font(.system(size: 12.5)).lineLimit(3)
-                    if let label = t.actionLabel, let action = t.action {
-                        Button(label) {
-                            action()
-                            model.dismissToast(t.id)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(.regularMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(.separator.opacity(0.5), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .frame(maxWidth: 560)
+                ToastView(toast: t)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .allowsHitTesting(model.toasts.contains { $0.action != nil })
+        // 鼠标停在提示上时暂停计时，方便阅读或点按钮
+        .onHover { model.setToastHovered($0) }
     }
+}
 
+struct ToastView: View {
+    @Environment(AppModel.self) private var model
+    let toast: Toast
+    @State private var showDetail = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(toast.isError ? .orange : .green)
+            Text(toast.message).font(.system(size: 12.5)).lineLimit(3)
+            if toast.isError {
+                Button("详情") { showDetail = true }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .popover(isPresented: $showDetail, arrowEdge: .top) {
+                        ToastDetail(text: toast.detail ?? toast.message)
+                    }
+                    // 看详情时这条提示不消失（详情是单独的小窗，鼠标移进去会被当成离开了提示）
+                    .onChange(of: showDetail) { _, open in model.setToastPinned(toast.id, open) }
+                Button { copyToPasteboard(toast.detail ?? toast.message); model.toast("已复制错误信息") } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("复制错误信息")
+            }
+            if let label = toast.actionLabel, let action = toast.action {
+                Button(label) {
+                    action()
+                    model.dismissToast(toast.id)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            Button { model.dismissToast(toast.id) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)) }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("关闭")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.separator.opacity(0.5), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+        .frame(maxWidth: 600)
+    }
+}
+
+struct ToastDetail: View {
+    let text: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ScrollView {
+                Text(text)
+                    .font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 260)
+            HStack {
+                Spacer()
+                Button("复制") { copyToPasteboard(text) }.controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 440)
+    }
 }
 
 extension ContentView {
@@ -287,7 +338,11 @@ struct MultiSelectionView: View {
                     }
                 }
                 .fixedSize()
-                Button("全部翻译") { for id in model.selection { model.translate(id) } }
+                Button("全部翻译") {
+                    for id in model.selection.sorted() { model.translate(id) }
+                    let queued = model.selection.filter { model.queuePosition($0) != nil }.count
+                    if queued > 0 { model.toast("\(model.selection.count - queued) 篇开始翻译，\(queued) 篇排队（侧边栏底部可查看队列）") }
+                }
                 Button("全部总结") { for id in model.selection { model.summarize(id) } }
                 Button("移到废纸篓…", role: .destructive) { model.requestDelete(model.selection) }
             }

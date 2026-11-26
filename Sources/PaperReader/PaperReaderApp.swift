@@ -19,7 +19,23 @@ struct PaperReaderApp: App {
         }
         .windowToolbarStyle(.unified(showsTitle: false))
         .defaultSize(width: 1440, height: 900)
-        .commands { AppCommands(model: model) }
+        .commands {
+            AppCommands(model: model)
+            ReaderCommands()
+        }
+
+        // 在新窗口中阅读（两篇对照着看）
+        WindowGroup("论文", id: "paper", for: String.self) { $paperId in
+            if let paperId {
+                PaperWindow(paperId: paperId)
+                    .environment(model)
+                    .frame(minWidth: 760, minHeight: 520)
+                    // 重新打开 app 时可能只恢复了论文窗口，主窗口不出现；这里也把 model 交给 AppDelegate，退出时才能保存
+                    .onAppear { appDelegate.model = model }
+            }
+        }
+        .windowToolbarStyle(.unified(showsTitle: true))
+        .defaultSize(width: 1180, height: 860)
 
         Settings {
             SettingsView()
@@ -35,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
+            // 让打开着的阅读区先保存阅读位置
+            NotificationCenter.default.post(name: .saveReaderState, object: nil)
             model?.commitAllOpened()
             // 等待排队中的写入完成，避免退出时丢失最后的修改
             model?.store.flush()
@@ -54,6 +72,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct AppCommands: Commands {
     let model: AppModel
+    @Environment(\.openWindow) private var openWindow
+    /// 当前窗口正在阅读的论文（独立论文窗口里是那篇，主窗口里是列表选中的那篇）
+    @FocusedValue(\.readerActions) private var reader
+
+    var target: Paper? { reader.flatMap { model.paper($0.paperId) } ?? model.selectedPaper }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -70,24 +93,28 @@ struct AppCommands: Commands {
                 .keyboardShortcut("o", modifiers: .command)
         }
         CommandMenu("论文") {
-            if let paper = model.selectedPaper {
+            Button("在新窗口中打开") { if let p = model.selectedPaper { openWindow(id: "paper", value: p.id) } }
+                .keyboardShortcut("o", modifiers: [.command, .option])
+                .disabled(model.selectedPaper == nil)
+            Divider()
+            if let paper = target {
                 Button("附加补充材料…") { attachSupplementPanel(model, paperId: paper.id) }
                     .disabled(!FileManager.default.fileExists(atPath: model.files(paper.id).originalPDF.path))
                 Divider()
             }
-            Button("翻译为中文") { if let p = model.selectedPaper { model.translate(p.id) } }
+            Button("翻译为中文") { if let p = target { model.translate(p.id) } }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
-                .disabled(model.selectedPaper == nil)
-            Button("AI 精读总结") { if let p = model.selectedPaper { model.summarize(p.id) } }
+                .disabled(target == nil)
+            Button("AI 精读总结") { if let p = target { model.summarize(p.id) } }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
-                .disabled(model.selectedPaper == nil)
+                .disabled(target == nil)
             Divider()
-            Button("收藏 / 取消收藏") { if let p = model.selectedPaper { model.update(p.id) { $0.starred.toggle() } } }
+            Button("收藏 / 取消收藏") { if let p = target { model.update(p.id) { $0.starred.toggle() } } }
                 .keyboardShortcut("d", modifiers: .command)
-                .disabled(model.selectedPaper == nil)
-            Button("在 Finder 中显示") { if let p = model.selectedPaper { model.revealInFinder(p.id) } }
+                .disabled(target == nil)
+            Button("在 Finder 中显示") { if let p = target { model.revealInFinder(p.id) } }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(model.selectedPaper == nil)
+                .disabled(target == nil)
         }
     }
 }
@@ -114,5 +141,20 @@ func importPDFPanel(_ model: AppModel) {
     panel.prompt = "导入"
     if panel.runModal() == .OK {
         model.importFiles(panel.urls)
+    }
+}
+
+/// 独立的论文窗口
+struct PaperWindow: View {
+    @Environment(AppModel.self) private var model
+    let paperId: String
+
+    var body: some View {
+        if model.paper(paperId) != nil {
+            PaperDetailView(paperId: paperId, columns: .constant(.detailOnly), standalone: true)
+                .overlay(alignment: .bottom) { ToastStack().padding(.bottom, 18) }
+        } else {
+            ContentUnavailableView(model.libraryLoaded ? "这篇论文已不在文献库中" : "正在加载…", systemImage: "doc.questionmark")
+        }
     }
 }

@@ -21,6 +21,8 @@ struct AppSettings: Codable, Equatable {
     var summaryModel: String = ""
     var summaryEffort: String = "medium"
     var concurrency: Int = 5
+    /// 同时翻译的论文篇数（其余排队）
+    var maxConcurrentTranslations: Int = 2
     var useGlossary: Bool = true
     var translationStyle: String = ""
 
@@ -42,6 +44,11 @@ struct AppSettings: Codable, Equatable {
     var syncScroll: Bool = true
     var bilingualFontSize: Double = 16
     var showInspector: Bool = true
+    var showPDFNav: Bool = false
+    /// 选中文字后自动翻译
+    var translateOnSelect: Bool = false
+    /// 对照模式：点击段落时高亮另一侧的对应段落
+    var clickToLocate: Bool = true
 
     static let key = "PaperReader.settings.v1"
 
@@ -76,6 +83,7 @@ struct AppSettings: Codable, Equatable {
         summaryModel = v(.summaryModel, d.summaryModel)
         summaryEffort = v(.summaryEffort, d.summaryEffort)
         concurrency = v(.concurrency, d.concurrency)
+        maxConcurrentTranslations = v(.maxConcurrentTranslations, d.maxConcurrentTranslations)
         useGlossary = v(.useGlossary, d.useGlossary)
         translationStyle = v(.translationStyle, d.translationStyle)
         preferredEngine = v(.preferredEngine, d.preferredEngine)
@@ -91,6 +99,9 @@ struct AppSettings: Codable, Equatable {
         syncScroll = v(.syncScroll, d.syncScroll)
         bilingualFontSize = v(.bilingualFontSize, d.bilingualFontSize)
         showInspector = v(.showInspector, d.showInspector)
+        showPDFNav = v(.showPDFNav, d.showPDFNav)
+        translateOnSelect = v(.translateOnSelect, d.translateOnSelect)
+        clickToLocate = v(.clickToLocate, d.clickToLocate)
     }
 
     static let defaults = AppSettings()

@@ -391,7 +391,7 @@
         hideToolbar();
       }, "换颜色"));
       items.push(sep());
-      items.push(btn("批注", () => { bridge({ action: "note", id: hid }); hideToolbar(); }));
+      items.push(btn("批注", () => { bridge({ action: "note", id: hid, rect: { x: r.left, y: r.top, w: r.width, h: r.height } }); hideToolbar(); }));
       items.push(btn("删除高亮", () => {
         highlights = highlights.filter((x) => x.id !== hid);
         clearMarks();
@@ -429,6 +429,19 @@
   window.addEventListener("scroll", () => { if (toolbar && !window.getSelection().toString()) hideToolbar(); }, { passive: true });
 
   window.getSelectionText = function () { return String(window.getSelection() || ""); };
+
+  // ---------- 阅读位置：滚动停下后报告给原生，下次打开时恢复 ----------
+  let posTimer = null;
+  window.addEventListener("scroll", () => {
+    clearTimeout(posTimer);
+    posTimer = setTimeout(() => {
+      const a = captureAnchor();
+      if (!a) return;
+      const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      bridge({ action: "position", key: a.key, ratio: Math.round(a.ratio * 1000) / 1000, progress: Math.min(1, window.scrollY / max) });
+    }, 500);
+  }, { passive: true });
+  window.restorePosition = function (key, ratio) { restoreAnchor({ key, ratio: ratio || 0 }); };
   bridge({ action: "ready" });
 </script>
 </body>

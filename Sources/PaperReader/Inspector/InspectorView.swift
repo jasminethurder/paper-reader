@@ -7,6 +7,8 @@ struct InspectorView: View {
     @Binding var tab: InspectorTab
     @Binding var chatQuote: String?
     var onJump: (String, PaperAnnotation) -> Void
+    /// 跳到某个 PDF 的某一页（页码从 0 开始）
+    var onJumpToPage: (String, Int) -> Void = { _, _ in }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -36,7 +38,7 @@ struct InspectorView: View {
                 switch tab {
                 case .summary: SummaryView(paperId: paperId)
                 case .chat: ChatView(paperId: paperId, quote: $chatQuote)
-                case .notes: NotesView(paperId: paperId)
+                case .notes: NotesView(paperId: paperId, onJumpToPage: onJumpToPage)
                 case .annotations: AnnotationsView(paperId: paperId, onJump: onJump)
                 case .info: InfoView(paperId: paperId)
                 }
@@ -58,21 +60,23 @@ struct InspectorView: View {
 struct NotesView: View {
     @Environment(AppModel.self) private var model
     let paperId: String
+    var onJumpToPage: (String, Int) -> Void = { _, _ in }
     @State private var text = ""
-    @State private var preview = false
+    @AppStorage("notes.layout") private var layout = "edit"   // edit / split / preview
     @State private var saveTask: Task<Void, Never>?
     @State private var loaded = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Picker("", selection: $preview) {
-                    Text("编辑").tag(false)
-                    Text("预览").tag(true)
+                Picker("", selection: $layout) {
+                    Text("编辑").tag("edit")
+                    Text("分屏").tag("split")
+                    Text("预览").tag("preview")
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 130)
+                .frame(width: 180)
                 Spacer()
                 Menu {
                     Button("复制全部") { copyToPasteboard(text) }
@@ -84,26 +88,48 @@ struct NotesView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             Divider()
-            if preview {
-                MarkdownWebView(markdown: text.isEmpty ? "*还没有笔记*" : text)
-            } else {
-                TextEditor(text: $text)
-                    .font(.system(size: 13))
-                    .scrollContentBackground(.hidden)
-                    .padding(8)
-                    .overlay(alignment: .topLeading) {
-                        if text.isEmpty {
-                            Text("在这里记录你的想法…\n支持 Markdown 和 $公式$。\n在 PDF 中右键选中文字 →「加入笔记」可快速摘录。")
-                                .font(.system(size: 12.5)).foregroundStyle(.tertiary).padding(14).allowsHitTesting(false)
-                        }
+            switch layout {
+            case "preview":
+                previewPane
+            case "split":
+                // 面板宽时左右分屏，窄时上下分屏
+                GeometryReader { geo in
+                    if geo.size.width >= 620 {
+                        HSplitView { editor.frame(minWidth: 220); previewPane.frame(minWidth: 220) }
+                    } else {
+                        VSplitView { editor.frame(minHeight: 120); previewPane.frame(minHeight: 120) }
                     }
-                    .onChange(of: text) { scheduleSave() }
+                }
+            default:
+                editor
             }
         }
         .onAppear { load() }
         .onDisappear { saveNow() }
         .onReceive(NotificationCenter.default.publisher(for: .notesChanged)) { n in
             if (n.object as? String) == paperId { loaded = false; load() }
+        }
+    }
+
+    var editor: some View {
+        TextEditor(text: $text)
+            .font(.system(size: 13))
+            .scrollContentBackground(.hidden)
+            .padding(8)
+            .overlay(alignment: .topLeading) {
+                if text.isEmpty {
+                    Text("在这里记录你的想法…\n支持 Markdown 和 $公式$。\n在 PDF 中右键选中文字 →「加入笔记」可快速摘录。")
+                        .font(.system(size: 12.5)).foregroundStyle(.tertiary).padding(14).allowsHitTesting(false)
+                }
+            }
+            .onChange(of: text) { scheduleSave() }
+    }
+
+    /// 预览中的“第 N 页”可以点击跳回 PDF
+    var previewPane: some View {
+        MarkdownWebView(markdown: text.isEmpty ? "*还没有笔记*" : NoteLinks.linkify(text)) { msg in
+            guard msg["action"] as? String == "page", let href = msg["href"] as? String, let link = NoteLinks.parse(href) else { return }
+            onJumpToPage(link.doc, link.page - 1)
         }
     }
 
@@ -187,7 +213,7 @@ struct AnnotationsView: View {
         let name = Self.docs.first { $0.0 == doc }?.1 ?? doc
         notes += (notes.isEmpty ? "" : "\n\n") + "## 标注摘录（\(name)）\n\n"
         for a in store.sorted {
-            notes += "> " + a.text.replacingOccurrences(of: "\n", with: " ") + (doc == "bilingual" ? "\n" : "（第 \(a.page + 1) 页）\n")
+            notes += "> " + a.text.replacingOccurrences(of: "\n", with: " ") + (doc == "bilingual" ? "\n" : "（\(NoteLinks.pageLabel(page: a.page + 1, doc: doc))）\n")
             if !a.note.isEmpty { notes += "\n" + a.note + "\n" }
             notes += "\n"
         }

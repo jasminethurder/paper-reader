@@ -94,6 +94,12 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
     public var status: ReadingStatus
     public var rating: Int
     public var lastPage: [String: Int]
+    /// 精确阅读位置：页码 + 页内偏移（0...1），例如 3.42 表示第 4 页的 42% 处
+    public var readingPosition: [String: Double]
+    /// 双语视图的阅读位置："块 key|块内比例"
+    public var bilingualAnchor: String?
+    /// 阅读进度（0...1，最近一次阅读的位置占全文的比例）
+    public var readProgress: Double?
     public var sourceKind: SourceKind?
     public var translation: TranslationInfo
     public var summaryStatus: JobStatus
@@ -115,6 +121,7 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
         self.status = .unread
         self.rating = 0
         self.lastPage = [:]
+        self.readingPosition = [:]
         self.translation = TranslationInfo()
         self.summaryStatus = .none
     }
@@ -137,7 +144,7 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, origin, arxivId, arxivVersion, title, titleZh, authors, abstract, abstractZh, categories, primaryCategory
         case published, updated, comment, journalRef, doi, addedAt, lastOpenedAt, collections, tags, starred, status, rating
-        case lastPage, sourceKind, translation, summaryStatus, summaryUpdatedAt, tldr, note
+        case lastPage, readingPosition, bilingualAnchor, readProgress, sourceKind, translation, summaryStatus, summaryUpdatedAt, tldr, note
     }
 
     // 宽松解码：缺失字段使用默认值，保证不同版本之间的兼容
@@ -167,6 +174,9 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
         status = (try? c.decode(ReadingStatus.self, forKey: .status)) ?? .unread
         rating = (try? c.decode(Int.self, forKey: .rating)) ?? 0
         lastPage = (try? c.decode([String: Int].self, forKey: .lastPage)) ?? [:]
+        readingPosition = (try? c.decode([String: Double].self, forKey: .readingPosition)) ?? [:]
+        bilingualAnchor = try? c.decode(String.self, forKey: .bilingualAnchor)
+        readProgress = try? c.decode(Double.self, forKey: .readProgress)
         sourceKind = try? c.decode(SourceKind.self, forKey: .sourceKind)
         translation = (try? c.decode(TranslationInfo.self, forKey: .translation)) ?? TranslationInfo()
         summaryStatus = (try? c.decode(JobStatus.self, forKey: .summaryStatus)) ?? .none
@@ -209,15 +219,124 @@ public struct LibraryIndex: Codable, Sendable {
     public var version: Int = 1
     public var collections: [PaperCollection] = []
     public var tagColors: [String: String] = [:]
+    /// 智能分类：保存下来的搜索词 + 筛选条件
+    public var smartCollections: [SmartCollection] = []
 
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case version, collections, tagColors }
+    enum CodingKeys: String, CodingKey { case version, collections, tagColors, smartCollections }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = (try? c.decode(Int.self, forKey: .version)) ?? 1
         collections = (try? c.decode([PaperCollection].self, forKey: .collections)) ?? []
         tagColors = (try? c.decode([String: String].self, forKey: .tagColors)) ?? [:]
+        smartCollections = (try? c.decode([SmartCollection].self, forKey: .smartCollections)) ?? []
+    }
+}
+
+// MARK: - 筛选与智能分类
+
+/// 论文列表的筛选条件（空条件 = 不筛选）
+public struct PaperFilter: Codable, Hashable, Sendable {
+    public enum Translated: String, Codable, Sendable, CaseIterable { case any, yes, no }
+
+    public var yearFrom: Int?
+    public var yearTo: Int?
+    /// 为空表示不限
+    public var statuses: Set<ReadingStatus> = []
+    public var translated: Translated = .any
+    /// 0 表示不限
+    public var minRating: Int = 0
+    public var starredOnly = false
+
+    public init() {}
+
+    public var isEmpty: Bool { self == PaperFilter() }
+
+    public func matches(_ p: Paper) -> Bool {
+        if yearFrom != nil || yearTo != nil {
+            guard let y = p.year else { return false }
+            if let a = yearFrom, y < a { return false }
+            if let b = yearTo, y > b { return false }
+        }
+        if !statuses.isEmpty && !statuses.contains(p.status) { return false }
+        switch translated {
+        case .any: break
+        case .yes: if p.translation.status != .done { return false }
+        case .no: if p.translation.status == .done { return false }
+        }
+        if minRating > 0 && p.rating < minRating { return false }
+        if starredOnly && !p.starred { return false }
+        return true
+    }
+
+    /// 简短描述（用于界面上的筛选摘要）
+    public var summary: [String] {
+        var parts: [String] = []
+        switch (yearFrom, yearTo) {
+        case let (a?, b?): parts.append(a == b ? "\(a) 年" : "\(a)–\(b) 年")
+        case let (a?, nil): parts.append("\(a) 年以后")
+        case let (nil, b?): parts.append("\(b) 年以前")
+        default: break
+        }
+        if !statuses.isEmpty { parts.append(ReadingStatus.allCases.filter { statuses.contains($0) }.map(\.label).joined(separator: "/")) }
+        if translated == .yes { parts.append("已翻译") }
+        if translated == .no { parts.append("未翻译") }
+        if minRating > 0 { parts.append("\(minRating) 星以上") }
+        if starredOnly { parts.append("收藏") }
+        return parts
+    }
+
+    enum CodingKeys: String, CodingKey { case yearFrom, yearTo, statuses, translated, minRating, starredOnly }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        yearFrom = try? c.decode(Int.self, forKey: .yearFrom)
+        yearTo = try? c.decode(Int.self, forKey: .yearTo)
+        statuses = (try? c.decode(Set<ReadingStatus>.self, forKey: .statuses)) ?? []
+        translated = (try? c.decode(Translated.self, forKey: .translated)) ?? .any
+        minRating = (try? c.decode(Int.self, forKey: .minRating)) ?? 0
+        starredOnly = (try? c.decode(Bool.self, forKey: .starredOnly)) ?? false
+    }
+}
+
+public struct SmartCollection: Codable, Identifiable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+    public var icon: String
+    public var query: String
+    public var filter: PaperFilter
+
+    public init(id: String = UUID().uuidString, name: String, icon: String = "line.3.horizontal.decrease.circle", query: String, filter: PaperFilter) {
+        self.id = id
+        self.name = name
+        self.icon = icon
+        self.query = query
+        self.filter = filter
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, icon, query, filter }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        name = (try? c.decode(String.self, forKey: .name)) ?? "智能分类"
+        icon = (try? c.decode(String.self, forKey: .icon)) ?? "line.3.horizontal.decrease.circle"
+        query = (try? c.decode(String.self, forKey: .query)) ?? ""
+        filter = (try? c.decode(PaperFilter.self, forKey: .filter)) ?? PaperFilter()
+    }
+
+    /// 搜索词按空格拆成多个词，全部命中才算匹配（与列表搜索一致）
+    public func matches(_ p: Paper, blob: String) -> Bool {
+        guard filter.matches(p) else { return false }
+        return PaperSearch.matches(blob: blob, query: query)
+    }
+}
+
+public enum PaperSearch {
+    public static func terms(_ query: String) -> [String] {
+        query.trimmingCharacters(in: .whitespaces).lowercased().split(separator: " ").map(String.init)
+    }
+    public static func matches(blob: String, query: String) -> Bool {
+        terms(query).allSatisfy { blob.contains($0) }
     }
 }
 
