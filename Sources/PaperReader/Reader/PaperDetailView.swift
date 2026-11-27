@@ -151,7 +151,14 @@ struct PaperDetailView: View {
                     supplementaryPDFs = files.supplementaryPDFs
                     refreshStamps()
                     setup(paper)
+                    #if DEMO
+                    DemoHooks.shared.originalCtl = originalCtl
+                    DemoHooks.shared.translatedCtl = translatedCtl
+                    #endif
                 }
+                #if DEMO
+                .onChange(of: DemoHooks.shared.modeTick) { _, _ in if let m = DemoHooks.shared.readingMode { mode = m } }
+                #endif
                 .onReceive(NotificationCenter.default.publisher(for: .paperFilesChanged)) { n in
                     if (n.object as? String) == paperId {
                         fileToken = UUID().uuidString

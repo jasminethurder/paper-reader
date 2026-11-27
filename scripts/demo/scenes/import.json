@@ -1,0 +1,93 @@
+{
+  "source": "build/demo/scenes/import/rec.mp4",
+  "meta": "build/demo/scenes/import/rec.mp4.json",
+  "events": "build/demo/scenes/import/events.jsonl",
+  "width": 1080,
+  "segments": [
+    {
+      "from": "click:import-field-1.6",
+      "to": "added+0.9"
+    },
+    {
+      "from": "downloaded-0.4",
+      "to": "click:mode-original+2.3"
+    }
+  ],
+  "camera": [
+    {
+      "at": "click:import-field-0.9",
+      "center": [
+        1015,
+        452
+      ],
+      "zoom": 1.75,
+      "dur": 0.9
+    },
+    {
+      "at": "click:add+0.3",
+      "zoom": 1,
+      "dur": 0.7
+    },
+    {
+      "at": "downloaded+0.7",
+      "center": [
+        900,
+        380
+      ],
+      "zoom": 1.25,
+      "dur": 1.1
+    }
+  ],
+  "cursor": {
+    "start": [
+      1080,
+      700
+    ],
+    "keys": [
+      {
+        "at": "click:import-field",
+        "pos": [
+          960,
+          450
+        ],
+        "lead": 0.9
+      },
+      {
+        "at": "click:add",
+        "pos": [
+          1240,
+          449
+        ],
+        "lead": 0.6
+      },
+      {
+        "at": "downloaded+1.4",
+        "pos": [
+          1080,
+          560
+        ],
+        "click": false,
+        "lead": 0.9
+      }
+    ]
+  },
+  "captions": [
+    {
+      "from": "click:import-field-1.5",
+      "to": "added+0.3",
+      "text": "粘贴 arXiv 链接，点「添加」"
+    },
+    {
+      "from": "added+0.4",
+      "to": "downloaded+0.9",
+      "text": "自动下载 PDF 和 LaTeX 源码"
+    },
+    {
+      "from": "downloaded+1.1",
+      "to": "click:mode-original+2.3",
+      "text": "下载完就能读，同时自动开始翻译"
+    }
+  ],
+  "outGIF": "docs/media/zh/import.gif",
+  "outMP4": "build/demo/out/import.mp4"
+}

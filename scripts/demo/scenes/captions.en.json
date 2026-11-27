@@ -1,0 +1,15 @@
+{
+  "粘贴 arXiv 链接，点「添加」": "Paste an arXiv link and click 添加 (Add)",
+  "自动下载 PDF 和 LaTeX 源码": "The PDF and LaTeX source download automatically",
+  "下载完就能读，同时自动开始翻译": "Start reading right away; translation starts automatically",
+  "点「开始翻译」": "Click 开始翻译 (Start translation)",
+  "Codex 翻译 LaTeX 源码（88 段，约 1 分钟）": "Codex translates the LaTeX source (88 paragraphs, about a minute)",
+  "重新编译成中文 PDF，公式、图表、版式都不变": "Recompiled into a Chinese PDF with the original layout, math and figures",
+  "「对照」：原文和中文 PDF 左右并排": "对照 (Side by side): original and Chinese PDF",
+  "按段落对齐，滚动一侧，另一侧跟到对应段落": "Paragraph-aligned: scroll one side, the other follows",
+  "「双语」：逐段中英对照": "双语 (Bilingual): paragraph by paragraph",
+  "选一个关注的方向，点「搜索近期精选」": "Pick a research topic and click 搜索近期精选 (Find recent picks)",
+  "从 arXiv、HF 每日论文、官方博客和新模型里找最近的内容": "Searches arXiv, HF daily papers, official blogs and new models",
+  "Codex 挑出值得读的，写好中文标题和一句话总结": "Codex picks what's worth reading and sums each up in one line",
+  "看推荐理由和摘要，一键加入文献库并翻译": "See why it's recommended; add to your library and translate in one click"
+}

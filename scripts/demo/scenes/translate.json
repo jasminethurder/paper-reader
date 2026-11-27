@@ -1,0 +1,86 @@
+{
+  "source": "build/demo/scenes/translate/rec.mp4",
+  "meta": "build/demo/scenes/translate/rec.mp4.json",
+  "events": "build/demo/scenes/translate/events.jsonl",
+  "width": 1080,
+  "segments": [
+    {
+      "from": "click:start-translate-2.0",
+      "to": "click:start-translate+0.9"
+    },
+    {
+      "from": "translated-0.5",
+      "to": "translated+2.5"
+    }
+  ],
+  "camera": [
+    {
+      "at": "click:start-translate-1.2",
+      "center": [
+        1016,
+        500
+      ],
+      "zoom": 1.7,
+      "dur": 0.9
+    },
+    {
+      "at": "click:start-translate+1.0",
+      "zoom": 1,
+      "dur": 0.1
+    },
+    {
+      "at": "translated+0.5",
+      "center": [
+        1016,
+        380
+      ],
+      "zoom": 1.5,
+      "dur": 1.1
+    }
+  ],
+  "cursor": {
+    "start": [
+      1120,
+      720
+    ],
+    "keys": [
+      {
+        "at": "click:start-translate",
+        "pos": [
+          978,
+          538
+        ],
+        "lead": 1.0
+      },
+      {
+        "at": "translated+1.2",
+        "pos": [
+          1080,
+          620
+        ],
+        "click": false,
+        "lead": 0.9
+      }
+    ]
+  },
+  "captions": [
+    {
+      "from": "click:start-translate-1.8",
+      "to": "click:start-translate+0.6",
+      "text": "点「开始翻译」"
+    },
+    {
+      "from": "click:start-translate+0.6",
+      "to": "translated+0.6",
+      "text": "Codex 翻译 LaTeX 源码（88 段，约 1 分钟）"
+    },
+    {
+      "from": "translated+0.7",
+      "to": "translated+2.5",
+      "text": "重新编译成中文 PDF，公式、图表、版式都不变"
+    }
+  ],
+  "outGIF": "docs/media/zh/translate.gif",
+  "outMP4": "build/demo/out/translate.mp4",
+  "finalHold": 2.2
+}

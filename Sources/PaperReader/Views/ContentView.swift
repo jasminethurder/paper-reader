@@ -255,6 +255,10 @@ struct WelcomeView: View {
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
+        #if DEMO
+        .onChange(of: DemoHooks.shared.importText) { _, t in if let t { input = t } }
+        .onChange(of: DemoHooks.shared.submitImport) { _, _ in add() }
+        #endif
     }
 
     private func add() {

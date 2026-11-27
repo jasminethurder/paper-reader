@@ -410,6 +410,9 @@ final class AppModel {
             sidebar = .topic(tid)
             radar.refresh(tid)
         }
+        #if DEMO
+        DemoDirector.start(self)
+        #endif
         if index.collections.isEmpty && papers.isEmpty {
             index.collections = [
                 PaperCollection(name: "待精读", icon: "bookmark", colorHex: "#E5609B", order: 0),

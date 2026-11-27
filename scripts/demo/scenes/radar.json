@@ -1,0 +1,122 @@
+{
+  "source": "build/demo/scenes/radar/rec.mp4",
+  "meta": "build/demo/scenes/radar/rec.mp4.json",
+  "events": "build/demo/scenes/radar/events.jsonl",
+  "width": 1080,
+  "segments": [
+    {
+      "from": "click:topic-1.2",
+      "to": "click:search+0.9"
+    },
+    {
+      "from": "searched-0.3",
+      "to": "click:item-2+2.6"
+    }
+  ],
+  "camera": [
+    {
+      "at": "click:topic-1.0",
+      "center": [
+        300,
+        190
+      ],
+      "zoom": 1.7,
+      "dur": 0.9
+    },
+    {
+      "at": "click:search+1.0",
+      "zoom": 1,
+      "dur": 0.1
+    },
+    {
+      "at": "click:item-0+0.5",
+      "center": [
+        860,
+        300
+      ],
+      "zoom": 1.25,
+      "dur": 1.0
+    }
+  ],
+  "cursor": {
+    "start": [
+      330,
+      620
+    ],
+    "keys": [
+      {
+        "at": "click:topic",
+        "pos": [
+          92,
+          232
+        ],
+        "lead": 0.8
+      },
+      {
+        "at": "click:search",
+        "pos": [
+          306,
+          138
+        ],
+        "lead": 0.8
+      },
+      {
+        "at": "searched+0.6",
+        "pos": [
+          420,
+          300
+        ],
+        "click": false,
+        "lead": 0.8
+      },
+      {
+        "at": "click:item-0",
+        "pos": [
+          400,
+          384
+        ],
+        "lead": 0.6
+      },
+      {
+        "at": "click:item-1",
+        "pos": [
+          400,
+          497
+        ],
+        "lead": 0.6
+      },
+      {
+        "at": "click:item-2",
+        "pos": [
+          400,
+          611
+        ],
+        "lead": 0.6
+      }
+    ]
+  },
+  "captions": [
+    {
+      "from": "click:topic-1.0",
+      "to": "click:search+0.5",
+      "text": "选一个关注的方向，点「搜索近期精选」"
+    },
+    {
+      "from": "click:search+0.5",
+      "to": "searched+0.8",
+      "text": "从 arXiv、HF 每日论文、官方博客和新模型里找最近的内容"
+    },
+    {
+      "from": "searched+0.9",
+      "to": "click:item-0-0.1",
+      "text": "Codex 挑出值得读的，写好中文标题和一句话总结"
+    },
+    {
+      "from": "click:item-0",
+      "to": "click:item-2+2.6",
+      "text": "看推荐理由和摘要，一键加入文献库并翻译"
+    }
+  ],
+  "outGIF": "docs/media/zh/radar.gif",
+  "outMP4": "build/demo/out/radar.mp4"
+}
