@@ -236,6 +236,46 @@ public enum CJKDoctor {
         return p.missingChars.count
     }
 
+    /// 注入的中文字体名（用来从日志里认出“中文字体加载失败”）
+    static func cjkFontNames(_ f: CJKFontSet) -> [String] {
+        if f.isFandol { return ["FandolSong", "FandolHei", "FandolKai", "FandolFang"] }
+        return [f.main, f.mainBold, f.italic, f.sans, f.sansBold, f.mono].compactMap { $0 }.filter { !$0.isEmpty }
+    }
+
+    /// 日志里的字体写法（“Songti SC”“[Songti SC.otf]/OT”“Kaiti SC/B/OT:script=hani”）是注入的中文字体时，返回字体名
+    static func cjkFontName(_ spec: String, _ names: [String]) -> String? {
+        var s = spec
+        if s.hasPrefix("[") { s.removeFirst() }
+        if let cut = s.firstIndex(where: { $0 == "]" || $0 == "/" || $0 == ":" }) { s = String(s[..<cut]) }
+        for ext in [".otf", ".ttf", ".ttc"] where s.lowercased().hasSuffix(ext) { s = String(s.dropLast(ext.count)) }
+        return names.contains { s == $0 || ($0.hasPrefix("Fandol") && s.hasPrefix($0)) } ? s : nil
+    }
+
+    /// 编译日志中加载失败的中文字体（找不到字体、某个字号载入失败）
+    public static func failedCJKFonts(in log: String, fonts: CJKFontSet) -> [String] {
+        let names = cjkFontNames(fonts)
+        // TeX 日志每 79 个字符硬换行，先拼回去
+        let flat = log.replacingOccurrences(of: "\n", with: "")
+        let ns = flat as NSString
+        let all = NSRange(location: 0, length: ns.length)
+        var out = Set<String>()
+        let notFound = try! NSRegularExpression(pattern: #"The font "([^"]+)" cannot be found"#)
+        let notLoadable = try! NSRegularExpression(pattern: #"Font \S+="([^"]+)" at [0-9.]+pt not loadable"#)
+        for re in [notFound, notLoadable] {
+            for m in re.matches(in: flat, range: all) {
+                if let name = cjkFontName(ns.substring(with: m.range(at: 1)), names) { out.insert(name) }
+            }
+        }
+        return out.sorted()
+    }
+
+    /// 这条编译错误是不是中文字体加载失败（这类错误与译文内容无关，不能据此回退译文）
+    public static func isFontLoadError(_ message: String, fonts: CJKFontSet) -> Bool {
+        let flat = message.replacingOccurrences(of: "\n", with: "")
+        guard flat.contains("not loadable") || flat.contains("cannot be found") else { return false }
+        return !failedCJKFonts(in: flat, fonts: fonts).isEmpty
+    }
+
     /// 修复建议
     public static func fixHint(_ report: Report) -> String {
         let tc = report.toolchain

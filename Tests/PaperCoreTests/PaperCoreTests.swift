@@ -637,3 +637,48 @@ struct RadarTests {
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("radar/\(t.id).json").path))
     }
 }
+
+@Suite("中文字体注入")
+struct CJKFontInjectTests {
+    let fonts = CJKFontSet(main: "Songti SC", mainBold: "Songti SC Bold", italic: "Kaiti SC", sans: "PingFang SC", sansBold: "PingFang SC Semibold", mono: "STHeiti")
+
+    @Test func injectGuardsFontDefaults() {
+        let tex = "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n"
+        let out = LatexInjector.inject(tex, engine: .xelatex, options: TypesetOptions(fonts: fonts))
+        let save = out.range(of: "\\clist_gclear:N \\g__fontspec_default_fontopts_clist")
+        let ctex = out.range(of: "]{ctex}")
+        let mono = out.range(of: "\\setCJKmonofont{STHeiti}")
+        let load = out.range(of: "\\setbox0=\\hbox{\\sffamily 中\\ttfamily 中}")
+        let restore = out.range(of: "\\clist_gset_eq:NN \\g__fontspec_default_fontopts_clist \\g__paperreader_fontopts_clist")
+        #expect(save != nil && ctex != nil && mono != nil && load != nil && restore != nil)
+        if let save, let ctex, let mono, let load, let restore {
+            #expect(save.lowerBound < ctex.lowerBound && ctex.lowerBound < mono.lowerBound && mono.lowerBound < load.lowerBound && load.lowerBound < restore.lowerBound)
+        }
+        let fandol = LatexInjector.inject(tex, engine: .xelatex, options: TypesetOptions(fonts: .fandol))
+        #expect(fandol.contains("fontset=fandol") && fandol.contains("\\g__paperreader_fontopts_clist"))
+        #expect(!LatexInjector.inject(tex, engine: .pdflatex, options: TypesetOptions(fonts: fonts)).contains("fontopts"))
+    }
+
+    @Test func detectsFailedCJKFonts() {
+        // 真实日志片段（XCharter 设置了 Extension=.otf 后），含 79 字符硬换行
+        let log = """
+        ./main.tex:6: Package fontspec Error: 
+        (fontspec)                The font "Songti SC" cannot be found; this may be
+        (fontspec)                but usually is not a fontspec bug.
+        ./main.tex:348: Font TU/SongtiSC(0)/b/n/9="[Songti SC Bold.otf]/OT" at 9.0pt no
+        t loadable: Metric (TFM) file or installed font not found.
+        ./main.tex:851: Font TU/SongtiSC(0)/m/it/9="[Kaiti SC.otf]/OT" at 9.0pt not loa
+        dable: Metric (TFM) file or installed font not found.
+        ./main.tex:900: Font TU/lmr/m/n/10="[MyLatin.otf]/OT" at 10.0pt not loadable: Metric (TFM) file or installed font not found.
+        The font "Some Paper Font" cannot be found
+        """
+        #expect(CJKDoctor.failedCJKFonts(in: log, fonts: fonts) == ["Kaiti SC", "Songti SC", "Songti SC Bold"])
+        #expect(CJKDoctor.failedCJKFonts(in: "Output written on main.pdf (3 pages).", fonts: fonts).isEmpty)
+        #expect(CJKDoctor.failedCJKFonts(in: "The font \"FandolSong-Regular\" cannot be found", fonts: .fandol) == ["FandolSong-Regular"])
+
+        let errors = LatexCompiler.parseErrors(log, mainName: "main.tex")
+        let fontErrors = errors.filter { CJKDoctor.isFontLoadError($0.message, fonts: fonts) }
+        #expect(fontErrors.compactMap(\.line) == [6, 348, 851])
+        #expect(!CJKDoctor.isFontLoadError("main.tex:12: Undefined control sequence.\nl.12 \\foo 中文", fonts: fonts))
+    }
+}

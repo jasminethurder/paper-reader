@@ -545,7 +545,7 @@ public final class TranslationPipeline: @unchecked Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let typesetJSON = (try? encoder.encode(config.typeset)).map { String(decoding: $0, as: UTF8.self) } ?? ""
-        let parts = [original, config.preferredEngine?.rawValue ?? "", typesetJSON, tc.xelatex ?? "", tc.pdflatex ?? "", tc.tectonic ?? ""]
+        let parts = [original, config.preferredEngine?.rawValue ?? "", typesetJSON, tc.xelatex ?? "", tc.pdflatex ?? "", tc.tectonic ?? "", "inject-\(LatexInjector.version)"]
         return StableHash.hex(parts.joined(separator: "\u{1}"), bytes: 16)
     }
 
@@ -609,6 +609,7 @@ public final class TranslationPipeline: @unchecked Sendable {
                 self.progress(PipelineProgress(stage: stage, fraction: frac))
             }
         }
+        var fontProblemReported = false
         for round in 0..<config.maxRepairRounds {
             try Task.checkCancellation()
             let frac = fractionRange.lowerBound + (fractionRange.upperBound - fractionRange.lowerBound) * Double(round) / Double(config.maxRepairRounds)
@@ -623,8 +624,25 @@ public final class TranslationPipeline: @unchecked Sendable {
             last = r
             lastWasFull = full
             try? r.log.write(to: files.compileLog, atomically: true, encoding: .utf8)
-            let newErrors = r.errors.filter { !baselineErrors.contains(Self.normalizeError($0)) }
+            // 中文字体加载失败是排版环境的问题，不是某一段译文引起的：不要据此回退译文，改用 Fandol 字体重新编译
+            let badFonts = engine == .pdflatex ? [] : CJKDoctor.failedCJKFonts(in: r.log, fonts: typeset.fonts)
+            let newErrors = r.errors.filter {
+                !baselineErrors.contains(Self.normalizeError($0)) && !CJKDoctor.isFontLoadError($0.message, fonts: typeset.fonts)
+            }
             log("译文编译第 \(round + 1) 次：\(r.succeeded ? "生成 PDF \(r.pageCount) 页" : "失败")，新增错误 \(newErrors.count) 个")
+            if !badFonts.isEmpty {
+                if !typeset.fonts.isFandol && round < config.maxRepairRounds - 1 {
+                    log("中文字体无法加载（\(badFonts.joined(separator: "、"))），改用 Fandol 字体重新编译")
+                    typeset.fonts = .fandol
+                    continue
+                }
+                if !fontProblemReported {
+                    fontProblemReported = true
+                    let msg = "中文字体无法加载（\(badFonts.joined(separator: "、"))），PDF 中的中文可能显示为方块。请在 设置 → 排版 中运行“中文排版检查”。"
+                    log(msg)
+                    cjkProblems.append(msg)
+                }
+            }
             var culprits = Set<Int>()
             for e in newErrors {
                 guard let line = e.line else { continue }
@@ -641,7 +659,7 @@ public final class TranslationPipeline: @unchecked Sendable {
                     typeset.fonts = .fandol
                     continue
                 }
-                if missing > 0 {
+                if missing > 0 && !fontProblemReported {
                     let msg = "中文 PDF 中有 \(missing) 处字符缺字，可能显示为方块。请在 设置 → 排版 中运行“中文排版检查”。"
                     log(msg)
                     cjkProblems.append(msg)

@@ -80,6 +80,30 @@ public enum LatexInjector {
         options: [.anchorsMatchLines])
     static let pdftexOption = try! NSRegularExpression(pattern: #"(\\(?:usepackage|documentclass|RequirePackage|PassOptionsToPackage)\s*\[[^\]]*?)\bpdftex\b,?"#)
 
+    /// 注入内容的版本（改动注入方式时加一，让“原文编译检查”的缓存失效）
+    public static let version = 2
+
+    /// 有些模板会全局设置 fontspec 的默认选项，例如 XCharter 宏包（Google / DeepMind 模板）在 XeLaTeX 下设置
+    /// \defaultfontfeatures{Extension=.otf}，之后的中文字体会被当成文件名“Songti SC.otf”查找而找不到，全文变成方块。
+    /// 设置中文字体期间暂时清空这些默认选项；xeCJK 的黑体、等宽字体第一次用到时才载入，所以在这里先用一次。
+    static let saveFontDefaults = """
+    \\ExplSyntaxOn
+    \\clist_gclear_new:N \\g__paperreader_fontopts_clist
+    \\clist_if_exist:NT \\g__fontspec_default_fontopts_clist
+      {
+        \\clist_gset_eq:NN \\g__paperreader_fontopts_clist \\g__fontspec_default_fontopts_clist
+        \\clist_gclear:N \\g__fontspec_default_fontopts_clist
+      }
+    \\ExplSyntaxOff
+    """
+    static let restoreFontDefaults = """
+    \\setbox0=\\hbox{\\sffamily 中\\ttfamily 中}
+    \\ExplSyntaxOn
+    \\clist_if_exist:NT \\g__fontspec_default_fontopts_clist
+      { \\clist_gset_eq:NN \\g__fontspec_default_fontopts_clist \\g__paperreader_fontopts_clist }
+    \\ExplSyntaxOff
+    """
+
     /// 在 \documentclass 之后插入中文支持
     public static func inject(_ tex: String, engine: TeXEngine, options: TypesetOptions) -> String {
         var s = tex
@@ -108,7 +132,9 @@ public enum LatexInjector {
 
                 %% ===== PaperReader：中文支持（Fandol 字体） =====
                 \\PassOptionsToPackage{quiet}{xeCJK}
+                \(saveFontDefaults)
                 \\usepackage[UTF8,scheme=plain,fontset=fandol]{ctex}
+                \(restoreFontDefaults)
                 \\providecommand{\\pdfinfo}[1]{}\(spread)
                 %% ===== 结束 =====
 
@@ -119,10 +145,12 @@ public enum LatexInjector {
 
             %% ===== PaperReader：中文支持 =====
             \\PassOptionsToPackage{quiet}{xeCJK}
+            \(saveFontDefaults)
             \\usepackage[UTF8,scheme=plain,fontset=none]{ctex}
             \\setCJKmainfont\(mo){\(f.main)}
             \\setCJKsansfont\(so){\(f.sans)}
             \\setCJKmonofont{\(f.mono)}
+            \(restoreFontDefaults)
             \\providecommand{\\pdfinfo}[1]{}\(spread)
             %% ===== 结束 =====
 

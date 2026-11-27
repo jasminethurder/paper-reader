@@ -126,6 +126,20 @@ case "build", "translate":
     for e in outcome.compileErrors.prefix(10) { print("错误：\(e.prefix(300))") }
     if let m = outcome.message { print(m) }
 
+case "rebuild":
+    // 只重新编译中文 PDF（不重新翻译），回退过的段落会重新尝试
+    guard args.count >= 2 else { fail("用法：prtool rebuild <dir>") }
+    let files = PaperFiles(dir: URL(fileURLWithPath: args[1]))
+    var cfg = PipelineConfig(typeset: TypesetOptions(fonts: CJKFontSet.detectDefault()))
+    if let e = option("--engine") { cfg.preferredEngine = TeXEngine(rawValue: e) }
+    let pipeline = TranslationPipeline(files: files, ctx: ctx(files), config: cfg, makeTranslator: { _ in FakeUnitTranslator() }, progress: { p in
+        print(String(format: "[%3.0f%%] %@", p.fraction * 100, p.stage))
+    })
+    let t0 = Date()
+    let outcome = try await pipeline.rebuildOnly()
+    print("\n结果：PDF=\(outcome.pdf?.path ?? "无") 引擎=\(outcome.engine?.rawValue ?? "-") 单元=\(outcome.total) 失败=\(outcome.failed) 回退=\(outcome.reverted) 耗时=\(Int(Date().timeIntervalSince(t0)))s")
+    if let m = outcome.message { print(m) }
+
 case "bilingual":
     guard args.count >= 2 else { fail("用法：prtool bilingual <dir>") }
     let files = PaperFiles(dir: URL(fileURLWithPath: args[1]))
