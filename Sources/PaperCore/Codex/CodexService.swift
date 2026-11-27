@@ -82,6 +82,9 @@ public actor CodexService {
         let extra = [
             "/Applications/Codex.app/Contents/Resources/codex",
             "/Applications/ChatGPT.app/Contents/Resources/codex",
+            // 新版 ChatGPT 桌面版把 codex 放在 codex-cli 子目录里
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
             "\(home)/.codex/bin/codex",
             "/opt/homebrew/bin/codex", "/usr/local/bin/codex",
         ]
