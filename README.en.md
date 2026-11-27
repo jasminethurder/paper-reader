@@ -6,6 +6,34 @@ A native macOS (SwiftUI + PDFKit) paper reader: paste an arXiv link → it downl
 
 > The app's interface is in Simplified Chinese, and it translates papers from English into Chinese. Menu and button names below are given in Chinese with an English gloss.
 
+## Demo
+
+> These are real screen recordings of the app. Waits for downloads and translation are sped up, with the speed shown in the top-right corner.
+
+### One-click import
+
+Paste an arXiv link; the PDF and LaTeX source are downloaded automatically, and you can start reading as soon as they arrive.
+
+![One-click import: paste an arXiv link and the PDF and LaTeX source download automatically](docs/media/en/import.gif)
+
+### One-click translation
+
+Codex translates the LaTeX source and XeLaTeX recompiles it into a Chinese PDF that keeps the original layout, math and figures. This 15-page paper has 88 paragraphs and took about a minute to translate.
+
+![One-click translation: start translating and get a fully typeset Chinese PDF about a minute later](docs/media/en/translate.gif)
+
+### Side-by-side reading
+
+对照 (Side by side) puts the original and Chinese PDFs next to each other and scrolls them paragraph by paragraph; 双语 (Bilingual) shows English and Chinese paragraph by paragraph.
+
+![Side-by-side reading with paragraph-aligned scrolling, and the bilingual view](docs/media/en/compare.gif)
+
+### Research radar
+
+For each research topic you follow, it finds recent papers, official blog posts and new models, and Codex picks the ones worth reading, with a Chinese title, a one-line summary and why it is recommended.
+
+![Research radar: find recent picks and read why each is recommended](docs/media/en/radar.gif)
+
 ## Build
 
 ```bash
