@@ -377,18 +377,54 @@ public enum RadarSources {
         for (a, b) in [("\\%", "%"), ("\\&", "&"), ("\\_", "_"), ("\\#", "#"), ("~", " "), ("``", "“"), ("''", "”"), ("\\times", "×"), ("\\sim", "~"), ("\\approx", "≈"), ("\\leq", "≤"), ("\\geq", "≥")] {
             t = t.replacingOccurrences(of: a, with: b)
         }
-        // 行内公式：只在内容很短（如 $^2$、$\pi_0$）时去掉 $ 和花括号
+        // 行内公式：只在内容很短（如 $^2$、$\pi_0$）时展开成普通文字：π₀、²
         let math = try! NSRegularExpression(pattern: #"\$([^$]{1,24})\$"#)
         let ns = t as NSString
         var out = ""
         var last = 0
         for m in math.matches(in: t, range: NSRange(location: 0, length: ns.length)) {
             out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
-            out += ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: "").replacingOccurrences(of: "\\", with: "")
+            out += plainMath(ns.substring(with: m.range(at: 1)))
             last = m.range.location + m.range.length
         }
         out += ns.substring(from: last)
         return out
+    }
+
+    static let greek: [(String, String)] = [
+        ("alpha", "α"), ("beta", "β"), ("gamma", "γ"), ("delta", "δ"), ("epsilon", "ε"), ("varepsilon", "ε"), ("theta", "θ"),
+        ("lambda", "λ"), ("mu", "μ"), ("pi", "π"), ("rho", "ρ"), ("sigma", "σ"), ("tau", "τ"), ("phi", "φ"), ("varphi", "φ"),
+        ("chi", "χ"), ("psi", "ψ"), ("omega", "ω"), ("Delta", "Δ"), ("Gamma", "Γ"), ("Omega", "Ω"), ("Phi", "Φ"), ("infty", "∞"),
+    ]
+    static let subscripts: [Character: Character] = ["0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉", "+": "₊", "-": "₋", "=": "₌", "(": "₍", ")": "₎"]
+    static let superscripts: [Character: Character] = ["0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", "+": "⁺", "-": "⁻", "=": "⁼", "(": "⁽", ")": "⁾", "n": "ⁿ"]
+
+    /// 很短的行内公式转成普通文字：\pi_0 → π₀，^{2} → ²；转不了的上下标保留 _ / ^
+    static func plainMath(_ s: String) -> String {
+        var t = s
+        // 长的命令名先替换（varepsilon 在 epsilon 之前）
+        for (k, v) in greek.sorted(by: { $0.0.count > $1.0.count }) {
+            t = t.replacingOccurrences(of: "\\" + k, with: v)
+        }
+        // _{...} 整组，或 _ 后的单个字符
+        let script = try! NSRegularExpression(pattern: #"([_^])(?:\{([^{}]*)\}|(.))"#)
+        let ns = t as NSString
+        var out = ""
+        var last = 0
+        for m in script.matches(in: t, range: NSRange(location: 0, length: ns.length)) {
+            out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+            let mark = ns.substring(with: m.range(at: 1))
+            let table = mark == "_" ? subscripts : superscripts
+            let body = ns.substring(with: m.range(at: 2).location != NSNotFound ? m.range(at: 2) : m.range(at: 3))
+            if !body.isEmpty && body.allSatisfy({ table[$0] != nil }) {
+                out += String(body.map { table[$0]! })
+            } else {
+                out += mark + body
+            }
+            last = m.range.location + m.range.length
+        }
+        out += ns.substring(from: last)
+        return out.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: "").replacingOccurrences(of: "\\", with: "")
     }
 
     /// 去掉 HTML 标签、合并空白

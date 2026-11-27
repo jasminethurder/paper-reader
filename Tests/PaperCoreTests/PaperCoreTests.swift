@@ -523,8 +523,10 @@ struct RadarTests {
     @Test("清理 arXiv 摘要里的 LaTeX 标记")
     func latex() {
         #expect(RadarSources.stripLatex(#"We introduce \textbf{WorldLeague} with \emph{60 tasks}, 71.8\% of runs"#) == "We introduce WorldLeague with 60 tasks, 71.8% of runs")
-        #expect(RadarSources.stripLatex("RoboEvo$^2$ and M$^{2}$AdaptVLA") == "RoboEvo^2 and M^2AdaptVLA")
-        #expect(RadarSources.stripLatex(#"$\pi_0$ policy"#) == "pi_0 policy")
+        #expect(RadarSources.stripLatex("RoboEvo$^2$ and M$^{2}$AdaptVLA") == "RoboEvo² and M²AdaptVLA")
+        #expect(RadarSources.stripLatex(#"$\pi_0$ policy"#) == "π₀ policy")
+        #expect(RadarSources.stripLatex("$π_0$: A Vision-Language-Action Flow Model") == "π₀: A Vision-Language-Action Flow Model")
+        #expect(RadarSources.stripLatex(#"$\pi_{0.5}$ and $x_{ij}$"#) == "π_0.5 and x_ij")
         #expect(RadarSources.stripLatex("plain text") == "plain text")
     }
 

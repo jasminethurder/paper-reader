@@ -143,7 +143,8 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
         }
     }
 
-    public var displayTitle: String { title.isEmpty ? "未命名论文" : title }
+    /// 显示用标题：arXiv 标题里的简单 LaTeX（如 $\pi_0$）转成普通文字 π₀
+    public var displayTitle: String { title.isEmpty ? "未命名论文" : RadarSources.stripLatex(title) }
 
     enum CodingKeys: String, CodingKey {
         case id, origin, arxivId, arxivVersion, title, titleZh, authors, abstract, abstractZh, categories, primaryCategory
