@@ -6,7 +6,7 @@ macOS 原生（SwiftUI + PDFKit）论文阅读器：粘贴 arXiv 链接 → 自�
 
 ## 演示
 
-> 以下动图都是 App 的真实录屏，等待下载、翻译的部分做了加速，画面右上角标有倍速。
+> 以下动图都是 App 的真实录屏，等待下载、翻译的部分剪掉了。动图由 [scripts/demo](scripts/demo) 里的脚本自动录制、合成。
 
 ### 一键导入
 
@@ -103,6 +103,7 @@ swift build --product prtool
 .build/debug/prtool translate /tmp/p --effort low
 .build/debug/prtool align /tmp/p             # 对照模式的段落对齐（需要 original.pdf 与 translated.pdf）
 .build/debug/prtool radar vla --days 14      # 领域追踪：抓取并按规则排序（vla / llm / agentic，--posts 只看文章与新模型，--prompt 打印 AI 精选提示词）
+scripts/demo/make_demo.sh                    # 重新录制、合成 README 里的演示动图（说明见 scripts/demo/README.md）
 ```
 
 ## 许可证

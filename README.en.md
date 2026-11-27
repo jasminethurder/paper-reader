@@ -8,7 +8,7 @@ A native macOS (SwiftUI + PDFKit) paper reader: paste an arXiv link → it downl
 
 ## Demo
 
-> These are real screen recordings of the app. Waits for downloads and translation are sped up, with the speed shown in the top-right corner.
+> These are real screen recordings of the app, with the waits for downloads and translation cut out. They are recorded and edited automatically by the scripts in [scripts/demo](scripts/demo).
 
 ### One-click import
 
@@ -105,6 +105,7 @@ swift build --product prtool
 .build/debug/prtool translate /tmp/p --effort low
 .build/debug/prtool align /tmp/p             # paragraph alignment for side-by-side mode (needs original.pdf and translated.pdf)
 .build/debug/prtool radar vla --days 14      # research radar: collect and rank by rules (vla / llm / agentic; --posts shows only posts and new models, --prompt prints the AI curation prompt)
+scripts/demo/make_demo.sh                    # re-record and re-edit the demo GIFs in this README (see scripts/demo/README.md, in Chinese)
 ```
 
 ## License
