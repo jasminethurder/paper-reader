@@ -23,7 +23,7 @@ SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk swift test \
 
 1. 安装并登录 Codex CLI：`npm install -g @openai/codex && codex login`
 2. （推荐）安装 TeX：`brew install --cask mactex-no-gui`；或在 app 设置 → 排版 中一键安装 Tectonic。没有 TeX 时只生成逐段双语网页视图。
-3. 拷贝 `Paper Reader.app`（首次打开如被拦截：右键 → 打开，或 `xattr -cr "Paper Reader.app"`）。
+3. 拷贝 `Paper Reader.app`，或从 [Releases](https://github.com/jasminethurder/paper-reader/releases) 下载（同时支持 Apple 芯片与 Intel）。首次打开如被拦截：运行 `xattr -cr "Paper Reader.app"`，或在「系统设置 → 隐私与安全性」中点「仍要打开」。
 
 app 会从登录 shell 读取 PATH 与 HTTPS_PROXY，因此通过 nvm 安装的 codex、终端里配置的代理都能用。
 
