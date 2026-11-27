@@ -69,7 +69,12 @@ swift build --product prtool
 .build/debug/prtool fetch https://arxiv.org/abs/2610.39302 /tmp/p
 .build/debug/prtool segment /tmp/p
 .build/debug/prtool build /tmp/p --fake      # 不调用模型，只测排版
+.build/debug/prtool rebuild /tmp/p           # 只重新编译中文 PDF（不重新翻译）
 .build/debug/prtool translate /tmp/p --effort low
 .build/debug/prtool align /tmp/p             # 对照模式的段落对齐（需要 original.pdf 与 translated.pdf）
 .build/debug/prtool radar vla --days 14      # 领域追踪：抓取并按规则排序（vla / llm / agentic，--posts 只看文章与新模型，--prompt 打印 AI 精选提示词）
 ```
+
+## 许可证
+
+[MIT](LICENSE)。内置的 KaTeX（`Resources/web/vendor/katex`）使用其自带的 MIT 许可证。
