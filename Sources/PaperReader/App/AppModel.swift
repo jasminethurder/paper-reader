@@ -10,6 +10,8 @@ enum SidebarItem: Hashable {
     case tag(String)
     /// 智能分类（保存的搜索 + 筛选）
     case smart(String)
+    /// 领域追踪：关注的研究方向
+    case topic(String)
 }
 
 enum PaperSort: String, CaseIterable, Identifiable {
@@ -84,6 +86,7 @@ struct SidebarCounts {
         case .collection(let c): return collection[c] ?? 0
         case .tag(let t): return tag[t] ?? 0
         case .smart(let s): return smart[s] ?? 0
+        case .topic: return 0
         }
     }
 }
@@ -250,6 +253,10 @@ final class AppModel {
 
     /// 正在生成中的总结（流式）
     var liveSummary: [String: String] = [:]
+    /// 领域追踪
+    let radar = RadarModel()
+    /// 下载完成后要翻译的论文（领域追踪里点“加入并翻译”）
+    @ObservationIgnored var translateAfterImport: Set<String> = []
     @ObservationIgnored private var chatSessions: [String: ChatSession] = [:]
     @ObservationIgnored private var annotationStores: [String: AnnotationStore] = [:]
     @ObservationIgnored private var writeFailObserver: NSObjectProtocol?
@@ -268,6 +275,7 @@ final class AppModel {
             guard let message = n.object as? String else { return }
             MainActor.assumeIsolated { self?.reportWriteError(message) }
         }
+        radar.app = self
         // 文献库在后台加载：访问受保护文件夹时 macOS 可能弹窗授权，不能阻塞界面
         Task {
             await reloadLibrary()
@@ -378,6 +386,7 @@ final class AppModel {
         guard store === self.store else { return }
         papers = result.papers
         index = result.index
+        radar.load(libraryRoot: store.root)
         libraryLoaded = true
         refreezeOpenedOrder()
         if !result.recovered.isEmpty {
@@ -395,6 +404,11 @@ final class AppModel {
         // 调试：启动时自动选中某篇论文（PR_DEBUG_SELECT=<论文 ID>）
         if let sel = ProcessInfo.processInfo.environment["PR_DEBUG_SELECT"], papers.contains(where: { $0.id == sel }) {
             selection = [sel]
+        }
+        // 调试：启动时打开某个领域并搜索近期精选（PR_DEBUG_RADAR=<方向 ID>）
+        if let tid = ProcessInfo.processInfo.environment["PR_DEBUG_RADAR"], radar.topic(tid) != nil {
+            sidebar = .topic(tid)
+            radar.refresh(tid)
         }
         if index.collections.isEmpty && papers.isEmpty {
             index.collections = [
@@ -470,6 +484,11 @@ final class AppModel {
         case .smart(let id):
             if let sc = index.smartCollections.first(where: { $0.id == id }) {
                 list = list.filter { sc.matches($0, blob: searchBlob($0)) }
+            }
+        case .topic(let id):
+            if let t = radar.topic(id) {
+                let ids = Set(radar.libraryPapers(t).map(\.id))
+                list = list.filter { ids.contains($0.id) }
             }
         }
         if !filter.isEmpty { list = list.filter { filter.matches($0) } }
@@ -877,16 +896,20 @@ final class AppModel {
 
     // MARK: 添加论文
 
-    func addArxiv(_ input: String, collection: String? = nil) {
+    /// - reveal: 是否切到“全部论文”并选中（领域追踪里加入时不跳走）
+    @discardableResult
+    func addArxiv(_ input: String, collection: String? = nil, reveal: Bool = true) -> String? {
         guard let aid = ArxivID.parse(input) else {
             toast("无法识别的 arXiv 链接或编号", error: true)
-            return
+            return nil
         }
         let pid = LibraryStore.paperId(forArxiv: aid)
         if paper(pid) != nil {
-            selection = [pid]
-            toast("这篇论文已经在文献库中")
-            return
+            if reveal {
+                selection = [pid]
+                toast("这篇论文已经在文献库中")
+            }
+            return pid
         }
         if clipboardSuggestion.flatMap(ArxivID.parse)?.base == aid.base { clipboardSuggestion = nil }
         var p = Paper(id: pid, origin: .arxiv, title: "正在获取 arXiv:\(aid.versioned)…")
@@ -895,11 +918,14 @@ final class AppModel {
         if let collection { p.collections = [collection] }
         withAnimation(.snappy) { papers.append(p) }
         try? store.saveSync(p)
-        selection = [pid]
-        if sidebar != .all, sidebar != nil {
-            if case .collection(let c) = sidebar, c == collection {} else { sidebar = .all }
+        if reveal {
+            selection = [pid]
+            if sidebar != .all, sidebar != nil {
+                if case .collection(let c) = sidebar, c == collection {} else { sidebar = .all }
+            }
         }
         download(pid)
+        return pid
     }
 
     func download(_ pid: String) {
@@ -938,7 +964,8 @@ final class AppModel {
             }
             // 预先准备全文（供 AI 使用）
             _ = await Task.detached { PaperText.fullText(files: files) }.value
-            if self.settings.autoTranslate { self.translate(pid) }
+            let wanted = self.translateAfterImport.remove(pid) != nil
+            if self.settings.autoTranslate || wanted { self.translate(pid) }
             if self.settings.autoSummarize && self.codexState.isReady {
                 switch self.settings.autoSummaryKind {
                 case "detailed": self.summarize(pid)
@@ -1113,7 +1140,8 @@ final class AppModel {
 
     /// 导入完成后按设置自动翻译 / 总结
     func autoProcess(_ pid: String) {
-        if settings.autoTranslate && codexState.isReady { translate(pid) }
+        let wanted = translateAfterImport.remove(pid) != nil
+        if (settings.autoTranslate || wanted) && codexState.isReady { translate(pid) }
         if settings.autoSummarize && codexState.isReady {
             switch settings.autoSummaryKind {
             case "detailed": summarize(pid)

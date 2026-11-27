@@ -13,11 +13,19 @@ struct ContentView: View {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 150, ideal: 230, max: 320)
         } content: {
-            PaperListView()
-                .navigationSplitViewColumnWidth(min: 130, ideal: 360, max: 620)
+            Group {
+                if case .topic(let tid) = model.sidebar {
+                    TopicFeedView(topicId: tid)
+                } else {
+                    PaperListView()
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 130, ideal: 360, max: 620)
         } detail: {
             Group {
-                if let p = model.selectedPaper {
+                if case .topic(let tid) = model.sidebar {
+                    TopicDetailView(topicId: tid)
+                } else if let p = model.selectedPaper {
                     PaperDetailView(paperId: p.id, columns: $columns)
                         .id(p.id)
                 } else if model.selection.count > 1 {

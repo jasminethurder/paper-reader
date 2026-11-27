@@ -37,6 +37,7 @@ app 会从登录 shell 读取 PATH 与 HTTPS_PROXY，因此通过 nvm 安装的 
 - 可在新窗口中打开论文（双击列表行或右键），两篇对着看
 - 网页导入：粘贴技术报告、博客等网页链接，提取正文（标题、作者、日期、章节、图片、视频与交互图表链接、表格、BibTeX），排成原文 PDF；翻译后生成同样版式的中文 PDF 与逐段双语对照，对照模式同样按段落对齐。链接本身是 PDF、或网页提供了论文 PDF / arXiv 版本时，直接用论文本身
 - 网页导入的论文多两种阅读模式：「网页」在 app 内打开原网站（交互图表、视频都能用，需要联网）；「网页翻译」在原网页每段下面插入译文，可切换中英对照 / 仅中文
+- 领域追踪：侧边栏「领域追踪」里放你关注的研究方向（默认三个：具身智能 Agent、VLA / 世界动作模型、大模型前沿，可增删改关键词、arXiv 分类、订阅源）。点「搜索近期精选」从 arXiv、Hugging Face 每日论文（带点赞数）、官方博客 RSS、HF 机构新模型（DeepSeek、Kimi、Qwen 等）、没有 RSS 的新闻页（如 Anthropic，用 sitemap 取日期）找最近的内容，由 Codex 挑出值得读的并写中文标题、一句话和推荐理由（可联网补充新模型发布）；没有 Codex 时按关键词、热度、新鲜度排序。每条可「加入文献库」「加入并翻译」「稍后读」「不感兴趣」（之后不再推荐）。「领域综述」根据文献库里这个方向的论文和近期精选，梳理技术路线、最新进展、你的阅读覆盖情况和接下来值得读的工作
 - 翻译流水线：展开 `\input` → 按段落切分 → 公式/引用/标签用 `[[Mn]]` 占位符保护 → 术语表 → 并发批量翻译 → 校验与重试 → 编译；编译出错时自动把出错段落回退为原文再编译
 - AI 精读（创新点、方法、实验、局限、术语、阅读建议），流式输出
 - 论文对话：模型与思考强度来自 Codex 的模型列表，可联网搜索，PDF 中右键「问 Codex」
@@ -70,4 +71,5 @@ swift build --product prtool
 .build/debug/prtool build /tmp/p --fake      # 不调用模型，只测排版
 .build/debug/prtool translate /tmp/p --effort low
 .build/debug/prtool align /tmp/p             # 对照模式的段落对齐（需要 original.pdf 与 translated.pdf）
+.build/debug/prtool radar vla --days 14      # 领域追踪：抓取并按规则排序（vla / llm / agentic，--posts 只看文章与新模型，--prompt 打印 AI 精选提示词）
 ```

@@ -134,16 +134,19 @@ extension AppModel {
         ArxivID.parse(s) != nil || WebURL.normalize(s) != nil
     }
 
-    func addWebPage(_ input: String, collection: String? = nil) {
+    @discardableResult
+    func addWebPage(_ input: String, collection: String? = nil, reveal: Bool = true) -> String? {
         guard let url = WebURL.normalize(input) else {
             toast("无法识别的链接", error: true)
-            return
+            return nil
         }
         let pid = WebURL.paperId(for: url)
         if paper(pid) != nil {
-            selection = [pid]
-            toast("这个网页已经在文献库中")
-            return
+            if reveal {
+                selection = [pid]
+                toast("这个网页已经在文献库中")
+            }
+            return pid
         }
         var p = Paper(id: pid, origin: .web, title: "正在获取网页：\(url.host ?? url.absoluteString)…")
         p.sourceURL = url.absoluteString
@@ -152,11 +155,14 @@ extension AppModel {
         if let collection { p.collections = [collection] }
         withAnimation(.snappy) { papers.append(p) }
         try? store.saveSync(p)
-        selection = [pid]
-        if sidebar != .all, sidebar != nil {
-            if case .collection(let c) = sidebar, c == collection {} else { sidebar = .all }
+        if reveal {
+            selection = [pid]
+            if sidebar != .all, sidebar != nil {
+                if case .collection(let c) = sidebar, c == collection {} else { sidebar = .all }
+            }
         }
         importWeb(pid, url: url)
+        return pid
     }
 
     func importWeb(_ pid: String, url: URL) {

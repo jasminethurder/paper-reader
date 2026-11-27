@@ -214,6 +214,31 @@ case "align":
     let missing = Set(pairs.map(\.unit)).subtracting(al.anchors.map(\.unit)).sorted()
     if !missing.isEmpty { print("未找到：\(missing)") }
 
+case "radar":
+    // prtool radar [方向 ID 或名称] [--days N] [--top N] [--prompt]
+    let key = args.count >= 2 && !args[1].hasPrefix("--") ? args[1] : nil
+    let topics = ResearchTopic.defaults.filter { t in key.map { t.id.contains($0) || t.name.contains($0) } ?? true }
+    guard !topics.isEmpty else { fail("没有这个方向，可选：\(ResearchTopic.defaults.map(\.id).joined(separator: ", "))") }
+    let cache = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("prtool-radar-cache")
+    let top = option("--top").flatMap(Int.init) ?? 15
+    for var t in topics {
+        if let d = option("--days").flatMap(Int.init) { t.days = d }
+        print("\n=== \(t.name)（最近 \(t.days) 天）")
+        if let q = t.arxivSearchQuery { print("arXiv 查询：\(q)") }
+        let t0 = Date()
+        let h = await RadarEngine.collect(topic: t, state: TopicState(), library: RadarLibraryContext(), cacheDir: cache) { print("  \($0)") }
+        print("来源：\(h.stats.joined(separator: " · "))，候选 \(h.candidates.count)，用时 \(String(format: "%.1f", Date().timeIntervalSince(t0))) 秒")
+        for w in h.warnings { print("  ⚠️ \(w)") }
+        let shown = args.contains("--posts") ? Array(h.candidates.filter { $0.kind != .paper }.prefix(top)) : RadarEngine.ruleBasedPicks(h.candidates, count: top)
+        for (i, c) in shown.enumerated() {
+            let date = Prompts.dateText(c.date)
+            print(String(format: "%2d. [%5.1f] ", i + 1, c.score) + "(\(c.kind.label)) \(c.title.prefix(90))\n      \(date) · \(c.source) · \(c.reason ?? "")\n      \(c.url)")
+        }
+        if args.contains("--prompt") {
+            print("\n--- AI 精选提示词 ---\n" + Prompts.radarCuration(topic: t, candidates: Array(h.candidates.prefix(40)), library: []))
+        }
+    }
+
 case "models":
     let models = try await CodexService.shared.listModels()
     for m in models { print("\(m.id)\t\(m.displayName)\t默认=\(m.isDefault)\t强度=\(m.efforts.joined(separator: ","))（默认 \(m.defaultEffort)）") }

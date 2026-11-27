@@ -425,3 +425,215 @@ struct WebImportTests {
         #expect(FileManager.default.fileExists(atPath: files.segments.path))
     }
 }
+
+@Suite("领域追踪")
+struct RadarTests {
+    @Test("关键词匹配：连字符、复数、缩写整词、中文、排除词")
+    func matcher() {
+        let m = TopicMatcher(keywords: ["vision-language-action", "VLA", "world action model", "robot policy", "具身智能"], excludes: ["autonomous driving"])
+        #expect(m.matches("A Vision Language Action model") == ["vision-language-action"])
+        #expect(m.matches("Scaling VLAs to 500B") == ["VLA"])
+        #expect(m.matches("VLAD descriptors for retrieval").isEmpty)
+        #expect(m.matches("Looped World-Action Models") == ["world action model"])
+        #expect(m.matches("Generalist robot policies") == ["robot policy"])
+        #expect(m.matches("面向具身智能的大模型") == ["具身智能"])
+        #expect(m.excluded("End-to-end Autonomous Driving with VLA"))
+        // 标题命中 3 分，正文命中 1 分且最多 4 分
+        let (s, matched) = m.score(title: "HOG-WAM world action model", body: "VLA vision-language-action robot policy")
+        #expect(s == 3 + 3)
+        #expect(matched.count == 4)
+    }
+
+    @Test("arXiv 查询由关键词和分类生成，中文关键词不参与")
+    func arxivQuery() {
+        let t = ResearchTopic(name: "x", keywords: ["world action model", "VLA", "具身"], arxivCategories: ["cs.RO", "cs.AI"])
+        #expect(t.arxivSearchQuery == #"(abs:"world action model" OR abs:VLA) AND (cat:cs.RO OR cat:cs.AI)"#)
+        var c = t
+        c.arxivQuery = "ti:WAM"
+        #expect(c.arxivSearchQuery == "ti:WAM")
+        #expect(ResearchTopic(name: "y", keywords: ["具身"]).arxivSearchQuery == nil)
+    }
+
+    @Test("方向配置缺字段时用默认值，旧数据不丢")
+    func lenientTopic() throws {
+        let json = #"{"id":"t1","name":"VLA","keywords":["VLA"],"days":500}"#
+        let t = try JSONDecoder().decode(ResearchTopic.self, from: Data(json.utf8))
+        #expect(t.name == "VLA" && t.useArxiv && t.useHFDaily && t.picks == 12 && t.days == 90)
+        #expect(ResearchTopic.defaults.count == 3)
+        let data = try JSONEncoder().encode(ResearchTopic.defaults)
+        #expect(try JSONDecoder().decode([ResearchTopic].self, from: data).map(\.id) == ResearchTopic.defaults.map(\.id))
+    }
+
+    @Test("RSS 与 Atom 解析")
+    func feeds() {
+        let rss = """
+        <?xml version="1.0"?><rss version="2.0"><channel><title>Blog</title>
+        <item><title><![CDATA[Introducing GPT-9]]></title><link>https://openai.com/index/gpt-9</link>
+        <description><![CDATA[<p>Our <b>best</b> model &amp; more.</p>]]></description><pubDate>Tue, 24 Nov 2026 13:00:00 GMT</pubDate></item>
+        <item><title>No date</title><link>/relative/post</link></item>
+        </channel></rss>
+        """
+        let r = FeedParser.parse(Data(rss.utf8), base: URL(string: "https://openai.com/news/rss.xml")!)
+        #expect(r.count == 2)
+        #expect(r[0].title == "Introducing GPT-9" && r[0].summary == "Our best model & more.")
+        #expect(r[0].date != nil)
+        #expect(r[1].link == "https://openai.com/relative/post" && r[1].date == nil)
+        let atom = """
+        <feed xmlns="http://www.w3.org/2005/Atom"><title>Q</title>
+        <entry><title>Qwen4 release</title><link rel="alternate" href="https://qwen.ai/blog/qwen4"/><link rel="enclosure" href="https://x/y.png"/>
+        <updated>2026-11-20T08:00:00Z</updated><summary>We release Qwen4.</summary><author><name>Qwen Team</name></author></entry></feed>
+        """
+        let a = FeedParser.parse(Data(atom.utf8), base: URL(string: "https://qwen.ai/feed.xml")!)
+        #expect(a.count == 1)
+        #expect(a[0].link == "https://qwen.ai/blog/qwen4" && a[0].authors == ["Qwen Team"] && a[0].date != nil)
+    }
+
+    @Test("新闻列表网页：只取同一栏目的文章链接，第一个够长的文字当标题")
+    func pageLinks() {
+        let html = """
+        <a href="/news/announcements">Announcements</a>
+        <a href="/news/claude-9"><span>Product</span><h3>Introducing Claude 9 and the new agent SDK</h3><p>Today we are releasing Claude 9, our most capable model so far with much better coding.</p><time>Nov 24, 2026</time></a>
+        <a href="https://other.com/news/x">Some other site article title here</a>
+        <a href="/careers">Join us at the company</a>
+        <a href="/news/claude-9#top">Introducing Claude 9 and the new agent SDK</a>
+        """
+        let links = RadarSources.extractLinks(html: html, page: URL(string: "https://www.anthropic.com/news")!)
+        #expect(links.count == 1)
+        #expect(links[0].url == "https://www.anthropic.com/news/claude-9")
+        #expect(links[0].title == "Introducing Claude 9 and the new agent SDK")
+        #expect(links[0].summary.hasPrefix("Today we are releasing"))
+        #expect(links[0].date.map { RadarSources.dayFormatter.string(from: $0) } == "2026-11-24")
+        #expect(RadarSources.titleFromSlug("https://a.com/news/claude-frontier-academy") == "Claude frontier academy")
+    }
+
+    @Test("同一次发布的模型版本合并成一条")
+    func modelVariants() {
+        let d = Date()
+        func m(_ id: String, _ likes: Int) -> RadarSources.HFModel { .init(id: id, likes: likes, downloads: 10, created: d, pipeline: nil, variants: []) }
+        let g = RadarSources.groupVariants([m("org/Kimi-K4-Instruct", 50), m("org/Kimi-K4", 900), m("org/Kimi-K4-FP8", 30),
+                                            m("org/Qwen5-VL-8B-Instruct", 5), m("org/Qwen5-VL-32B", 7), m("org/MiniMax-H3-Image-PE", 3),
+                                            m("org/MiniMax-H3-Image", 100)])
+        #expect(g.count == 3)
+        let kimi = g.first { $0.id == "org/Kimi-K4" }
+        #expect(kimi?.likes == 900 && kimi?.variants.count == 2)
+        #expect(g.contains { $0.id.hasPrefix("org/Qwen5-VL") && $0.variants.count == 1 })
+        #expect(g.contains { $0.id == "org/MiniMax-H3-Image" && $0.variants == ["org/MiniMax-H3-Image-PE"] })
+    }
+
+    @Test("清理 arXiv 摘要里的 LaTeX 标记")
+    func latex() {
+        #expect(RadarSources.stripLatex(#"We introduce \textbf{WorldLeague} with \emph{60 tasks}, 71.8\% of runs"#) == "We introduce WorldLeague with 60 tasks, 71.8% of runs")
+        #expect(RadarSources.stripLatex("RoboEvo$^2$ and M$^{2}$AdaptVLA") == "RoboEvo^2 and M^2AdaptVLA")
+        #expect(RadarSources.stripLatex(#"$\pi_0$ policy"#) == "pi_0 policy")
+        #expect(RadarSources.stripLatex("plain text") == "plain text")
+    }
+
+    @Test("HF 每日论文解析")
+    func hfDaily() {
+        let json = #"[{"paper":{"id":"2611.25595","title":"LoopedWAM:\n Looped World Action Models","summary":"We  propose.","upvotes":5,"authors":[{"name":"A"},{"name":"B"}],"publishedAt":"2026-11-18T19:00:00.000Z","ai_keywords":["World Action Models"]},"organization":{"name":"x","fullname":"X Lab"}}]"#
+        let r = RadarSources.parseHFDaily(Data(json.utf8))
+        #expect(r.count == 1)
+        #expect(r[0].title == "LoopedWAM: Looped World Action Models" && r[0].summary == "We propose." && r[0].authors == ["A", "B"])
+        #expect(r[0].org == "X Lab" && r[0].published != nil && r[0].keywords == ["World Action Models"])
+    }
+
+    func paper(_ id: String, _ title: String, upvotes: Int? = nil, authors: [String] = []) -> RadarItem {
+        var it = RadarItem(id: RadarItem.id(arxiv: id), kind: .paper, title: title, url: "https://arxiv.org/abs/\(id)", source: "arXiv")
+        it.arxivId = id
+        it.upvotes = upvotes
+        it.authors = authors
+        it.date = Date()
+        return it
+    }
+
+    @Test("打分：去掉文献库里已有的和不感兴趣的，热度与作者加分")
+    func ranking() {
+        let topic = ResearchTopic(name: "VLA", keywords: ["VLA", "world action model"], days: 14)
+        let cands: [RadarEngine.Candidate] = [
+            .init(item: paper("1", "A VLA model")),
+            .init(item: paper("2", "A VLA model with many likes", upvotes: 120)),
+            .init(item: paper("3", "VLA already in library")),
+            .init(item: paper("4", "VLA dismissed")),
+            .init(item: paper("5", "World action model by a known author", authors: ["Chelsea Finn"])),
+        ]
+        let lib = RadarLibraryContext(arxivIds: ["3"], urls: [], authors: ["chelsea finn"])
+        let (ranked, skipped) = RadarEngine.rank(cands, topic: topic, library: lib, exclude: [RadarItem.id(arxiv: "4")], now: Date())
+        #expect(skipped == 1)
+        #expect(ranked.map(\.arxivId) == ["2", "5", "1"])
+        #expect(ranked[0].reason?.contains("120 赞") == true)
+        #expect(ranked[1].reason?.contains("Chelsea Finn") == true)
+    }
+
+    @Test("规则精选给文章 / 新模型留名额")
+    func quota() {
+        var items = (0..<20).map { i -> RadarItem in var p = paper("p\(i)", "paper \(i)"); p.score = 20 - Double(i); return p }
+        for i in 0..<4 {
+            var post = RadarItem(id: "url:\(i)", kind: .post, title: "Introducing model \(i)", url: "https://x.com/\(i)", source: "Blog")
+            post.score = 5 - Double(i) * 0.1
+            items.append(post)
+        }
+        let picks = RadarEngine.ruleBasedPicks(items, count: 12)
+        #expect(picks.count == 12)
+        #expect(picks.filter { $0.kind == .post }.count == 4)
+        let cands = RadarEngine.curationCandidates(items, limit: 15)
+        #expect(cands.count == 15 && cands.filter { $0.kind == .post }.count == 4)
+    }
+
+    @Test("AI 精选结果：低分丢弃、联网补充去重、解析容错")
+    func curation() throws {
+        let cands = [paper("1", "A"), paper("2", "B"), paper("3", "C")]
+        let text = """
+        好的，结果如下：
+        ```json
+        {"overview":"VLA 在扩大规模。","picks":[{"index":1,"score":5,"titleZh":"乙","tldr":"做了 B。","reason":"很重要"},
+        {"index":0,"score":2,"titleZh":"甲","tldr":"","reason":""},{"index":9,"score":5,"titleZh":"越界","tldr":"","reason":""},
+        {"index":1,"score":4,"titleZh":"重复","tldr":"","reason":""}],
+        "extra":[{"title":"Claude 9","url":"https://www.anthropic.com/news/claude-9?utm_source=x","source":"Anthropic","date":"2026-11-24","tldr":"新模型","reason":"大厂发布"},
+        {"title":"dup","url":"https://arxiv.org/abs/3","source":"arXiv","date":"","tldr":"","reason":""}]}
+        ```
+        """
+        let r = try #require(Prompts.parseRadar(text))
+        #expect(r.overview == "VLA 在扩大规模。")
+        let out = RadarEngine.applyCuration(r, candidates: cands, library: RadarLibraryContext(), exclude: [], limit: 10)
+        #expect(out.map(\.id) == [RadarItem.id(arxiv: "2"), "url:https://www.anthropic.com/news/claude-9"])
+        #expect(out[0].titleZh == "乙" && out[0].aiScore == 5 && out[0].reason == "很重要")
+        let claude = try #require(out.first { $0.kind == .post })
+        #expect(claude.url == "https://www.anthropic.com/news/claude-9" && claude.aiScore == 4 && claude.date != nil)
+        // 候选里已经有的 arXiv 论文（3 号不在 picks 里，但在候选中）不作为补充重复加入
+        #expect(!out.contains { $0.arxivId == "3" })
+    }
+
+    @Test("新一轮精选替换旧推荐，保留稍后读和已加入")
+    func merge() {
+        var st = TopicState()
+        var a = paper("1", "A"); a.status = .later
+        var b = paper("2", "B"); b.status = .new; b.seen = true
+        var c = paper("3", "C"); c.status = .added
+        let d = paper("4", "D")
+        st.items = [a, b, c, d]
+        st.merge(picks: [paper("2", "B"), paper("5", "E"), paper("1", "A again")])
+        #expect(st.items.map(\.arxivId) == ["2", "5", "1", "3"])
+        #expect(st.items[0].seen)
+        #expect(st.items.first { $0.arxivId == "1" }?.status == .later)
+        #expect(st.unseenCount == 1)
+    }
+
+    @Test("领域追踪数据保存在文献库的 radar 目录")
+    func store() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pr-radar-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let s = RadarStore(libraryRoot: root)
+        #expect(s.loadTopics().count == 3)
+        var t = ResearchTopic.defaults[1]
+        t.days = 7
+        s.saveTopics([t])
+        #expect(s.loadTopics().map(\.days) == [7])
+        var st = TopicState()
+        st.items = [paper("1", "A")]
+        st.summary = "## 综述"
+        s.saveState(st, for: t.id)
+        let back = s.loadState(t.id)
+        #expect(back.items.count == 1 && back.summary == "## 综述")
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("radar/\(t.id).json").path))
+    }
+}

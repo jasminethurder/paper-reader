@@ -20,6 +20,32 @@ struct SidebarView: View {
                 row(.starred, "收藏", "star", counts)
                 row(.translated, "已翻译", "character.book.closed.zh", counts)
             }
+            Section {
+                ForEach(model.radar.topics) { t in
+                    TopicSidebarRow(topic: t).tag(SidebarItem.topic(t.id))
+                }
+                .onMove { from, to in model.radar.move(from: from, to: to) }
+            } header: {
+                HStack {
+                    Text("领域追踪")
+                    Spacer()
+                    Menu {
+                        Button("新建方向…") { model.radar.newTopic() }
+                        Button("全部搜索近期精选") { model.radar.refreshAll() }
+                            .disabled(model.radar.topics.isEmpty)
+                        if model.radar.missingDefaults {
+                            Divider()
+                            Button("恢复默认方向") { model.radar.restoreDefaults() }
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("新建方向、全部更新")
+                }
+            }
             Section("阅读状态") {
                 ForEach(ReadingStatus.allCases) { s in
                     row(.status(s), s.label, s.symbol, counts)
@@ -93,6 +119,9 @@ struct SidebarView: View {
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom) { SidebarFooter() }
         .splitGrip(.trailing, width: 7)
+        .sheet(item: Binding(get: { model.radar.editing }, set: { model.radar.editing = $0 })) { t in
+            TopicEditor(topic: t, isNew: model.radar.editingIsNew) { model.radar.save($0) }
+        }
         .sheet(item: $editing) { c in
             CollectionEditor(collection: c) { model.updateCollection($0) }
         }

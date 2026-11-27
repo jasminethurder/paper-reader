@@ -101,6 +101,7 @@ struct PaperListView: View {
         case .collection(let c): return model.index.collections.first { $0.id == c }?.name ?? "分类"
         case .tag(let t): return "#\(t)"
         case .smart(let id): return model.index.smartCollections.first { $0.id == id }?.name ?? "智能分类"
+        case .topic(let id): return model.radar.topic(id)?.name ?? "领域追踪"
         }
     }
 
