@@ -1,5 +1,7 @@
 # Paper Reader
 
+**简体中文** · [English](README.en.md)
+
 macOS 原生（SwiftUI + PDFKit）论文阅读器：粘贴 arXiv 链接 → 自动下载 PDF 与 LaTeX 源码 → 用 Codex 翻译源码并用 XeLaTeX 重新编译成**保留原版式的中文 PDF** → AI 精读总结 → 针对论文的 Codex 对话（可选模型与思考强度）→ 分类 / 标签 / 高亮 / 笔记。
 
 ## 构建
