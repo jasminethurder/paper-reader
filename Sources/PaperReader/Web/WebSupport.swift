@@ -9,10 +9,15 @@ enum WebResources {
         if let r = Bundle.main.resourceURL?.appendingPathComponent("web"), FileManager.default.fileExists(atPath: r.appendingPathComponent("common.css").path) {
             return r
         }
+        #if DEBUG
         // 开发模式：Sources/PaperReader/Web/WebSupport.swift → 项目根目录
         let src = URL(fileURLWithPath: #filePath)
         let root = src.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         return root.appendingPathComponent("Resources/web")
+        #else
+        // 发布版不带源码路径（#filePath 会把编译机器上的绝对路径写进程序）
+        return Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/web")
+        #endif
     }()
 }
 
