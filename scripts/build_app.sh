@@ -24,10 +24,12 @@ fi
 
 echo "▶︎ 编译（release）…"
 if [ "$MODE" = "universal" ]; then
-  swift build -c release --product PaperReader --triple arm64-apple-macosx14.0
-  swift build -c release --product PaperReader --triple x86_64-apple-macosx14.0
-  ARM_BIN="$ROOT/.build/arm64-apple-macosx/release/PaperReader"
-  X86_BIN="$ROOT/.build/x86_64-apple-macosx/release/PaperReader"
+  # 每个架构用单独的构建目录：新版 SwiftPM 会把不同 --triple 的产物放进同一个目录，后编译的会覆盖先编译的
+  for arch in arm64 x86_64; do
+    swift build -c release --product PaperReader --triple "$arch-apple-macosx14.0" --scratch-path "$ROOT/.build/$arch"
+  done
+  ARM_BIN="$(swift build -c release --product PaperReader --triple arm64-apple-macosx14.0 --scratch-path "$ROOT/.build/arm64" --show-bin-path)/PaperReader"
+  X86_BIN="$(swift build -c release --product PaperReader --triple x86_64-apple-macosx14.0 --scratch-path "$ROOT/.build/x86_64" --show-bin-path)/PaperReader"
 else
   swift build -c release --product PaperReader
   BIN="$(swift build -c release --product PaperReader --show-bin-path)/PaperReader"
