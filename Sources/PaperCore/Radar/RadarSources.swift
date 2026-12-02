@@ -29,22 +29,43 @@ public enum RadarSources {
 
     // MARK: arXiv
 
-    /// arXiv 要求两次请求之间至少隔 3 秒
-    actor ArxivGate {
-        static let shared = ArxivGate()
-        private var last = Date.distantPast
-        func wait() async {
-            let gap = Date().timeIntervalSince(last)
-            if gap < 3.2 { try? await Task.sleep(nanoseconds: UInt64((3.2 - gap) * 1_000_000_000)) }
-            last = Date()
+    public struct ArxivHarvest: Sendable {
+        public var papers: [ArxivMetadata]
+        /// 用了备用来源时的说明
+        public var note: String?
+    }
+
+    /// 最近的论文：优先用一小时内的缓存，再用 arXiv 接口；接口不可用时改用备用来源
+    public static func arxiv(query: String, since: Date, cacheDir: URL? = nil, now: Date = Date()) async throws -> ArxivHarvest {
+        let days = Int(now.timeIntervalSince(since) / 86400)
+        let cache = cacheDir?.appendingPathComponent("arxiv-\(StableHash.hex("\(days)|\(query)", bytes: 8)).json")
+        if let cache, let t = (try? cache.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+           now.timeIntervalSince(t) < 3600, let d = try? Data(contentsOf: cache), let list = try? JSONDecoder().decode([ArxivMetadata].self, from: d) {
+            return ArxivHarvest(papers: list)
+        }
+        do {
+            let list = try await arxivAPI(query: query, since: since)
+            if let cache, !list.isEmpty {
+                try? FileManager.default.ensureDirectory(cache.deletingLastPathComponent())
+                try? JSONEncoder().encode(list).write(to: cache, options: .atomic)
+            }
+            return ArxivHarvest(papers: list)
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw error }
+            let reason = (error as? ArxivBlocked).map { "接口暂时拒绝访问（\(ArxivBlocked.clock($0.until)) 后再用）" } ?? "接口不可用（\(RadarEngine.describe(error))）"
+            do {
+                let r = try await ArxivFallback.recent(query: query, since: since, now: now)
+                return ArxivHarvest(papers: r.papers, note: "\(reason)，这次改用 OpenAlex 和 arXiv RSS，最近几天的论文可能不全" + (r.gap.map { "；" + $0 } ?? ""))
+            } catch let second {
+                throw ArxivError.unavailable("\(reason)；备用来源也失败：\(RadarEngine.describe(second))")
+            }
         }
     }
 
     /// 按提交时间倒序取最近的论文，直到超出时间范围（最多 3 页 × 200 篇）
-    public static func arxiv(query: String, since: Date) async throws -> [ArxivMetadata] {
+    static func arxivAPI(query: String, since: Date) async throws -> [ArxivMetadata] {
         var out: [ArxivMetadata] = []
         for page in 0..<3 {
-            await ArxivGate.shared.wait()
             var comps = URLComponents(string: ArxivClient.apiBase)!
             comps.queryItems = [
                 URLQueryItem(name: "search_query", value: query),
@@ -53,9 +74,7 @@ public enum RadarSources {
                 URLQueryItem(name: "sortBy", value: "submittedDate"),
                 URLQueryItem(name: "sortOrder", value: "descending"),
             ]
-            // URLComponents 不会转义 +，arXiv 会把 + 当成空格，这里没有问题；但引号和括号需要转义
-            let data = try await get(comps.url!)
-            let entries = AtomFeedParser.parse(data)
+            let entries = AtomFeedParser.parse(try await ArxivGate.shared.data(from: comps.url!))
             out += entries.filter { ($0.published ?? .distantPast) >= since }
             if entries.count < 200 { break }
             if let last = entries.last?.published, last < since { break }

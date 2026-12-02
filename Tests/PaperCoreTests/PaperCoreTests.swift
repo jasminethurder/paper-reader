@@ -834,3 +834,141 @@ struct FolderTests {
         #expect(!s.contains("我的私人备注"))
     }
 }
+
+@Suite("arXiv 备用来源")
+struct ArxivFallbackTests {
+    /// 记录请求时刻，按预设的状态码返回
+    actor Server {
+        var codes: [Int]
+        var headers: [String: String] = [:]
+        private(set) var log: [(start: Date, end: Date)] = []
+        private(set) var running = 0, maxRunning = 0
+        init(_ codes: [Int], headers: [String: String] = [:]) { self.codes = codes; self.headers = headers }
+        func handle(_ url: URL) async -> (Data, HTTPURLResponse) {
+            running += 1; maxRunning = max(maxRunning, running)
+            let t = Date()
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            running -= 1
+            log.append((t, Date()))
+            let code = codes.isEmpty ? 200 : codes.removeFirst()
+            return (Data("ok".utf8), HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!)
+        }
+    }
+    let url = URL(string: "https://example.org/api")!
+    func stateFile() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("gate-\(UUID().uuidString).json") }
+
+    @Test("闸门：同时来的请求一个一个走，两次之间有间隔")
+    func gateSerializes() async throws {
+        let s = Server([])
+        let gate = ArxivGate(stateURL: nil, gap: 0.1) { await s.handle($0) }
+        try await withThrowingTaskGroup(of: Data.self) { g in
+            for _ in 0..<4 { g.addTask { try await gate.data(from: url) } }
+            for try await d in g { #expect(String(decoding: d, as: UTF8.self) == "ok") }
+        }
+        let log = await s.log
+        #expect(await s.maxRunning == 1 && log.count == 4)
+        for (a, b) in zip(log, log.dropFirst()) { #expect(b.start.timeIntervalSince(a.end) >= 0.09) }
+    }
+
+    @Test("闸门：被拒后停手，排队的和重启后的都不再请求；到时间恢复")
+    func gateBlocks() async throws {
+        let f = stateFile()
+        defer { try? FileManager.default.removeItem(at: f) }
+        let s = Server([403])
+        let gate = ArxivGate(stateURL: f, gap: 0, cooldown: 0.6) { await s.handle($0) }
+        let a = Task { try await gate.data(from: url) }, b = Task { try await gate.data(from: url) }
+        for t in [a, b] { await #expect(throws: ArxivBlocked.self) { try await t.value } }
+        #expect(await s.log.count == 1)
+        // 新的闸门（相当于重启 App）读到同一个状态
+        let again = ArxivGate(stateURL: f, gap: 0, cooldown: 0.6) { await s.handle($0) }
+        await #expect(throws: ArxivBlocked.self) { try await again.data(from: url) }
+        #expect(await s.log.count == 1)
+        try await Task.sleep(nanoseconds: 700_000_000)
+        #expect(try await again.data(from: url).count == 2)
+    }
+
+    @Test("闸门：服务器要求等更久时照做；其他错误不停手")
+    func gateRetryAfter() async throws {
+        let f = stateFile()
+        defer { try? FileManager.default.removeItem(at: f) }
+        let s = Server([500, 429], headers: ["Retry-After": "7200"])
+        let gate = ArxivGate(stateURL: f, gap: 0, cooldown: 1) { await s.handle($0) }
+        await #expect(throws: HTTPError.self) { try await gate.data(from: url) }
+        #expect(await gate.blockedUntil == nil)
+        await #expect(throws: ArxivBlocked.self) { try await gate.data(from: url) }
+        let until = try #require(await gate.blockedUntil)
+        #expect(until.timeIntervalSinceNow > 7000)
+    }
+
+    @Test("查询语句：取出检索词、分类和与或关系；不支持的写法返回 nil")
+    func parseQuery() throws {
+        let hoi = try #require(ArxivQueryTerms.parse(#"(abs:"human-object interaction" OR abs:HOI) AND (cat:cs.CV OR cat:cs.RO)"#))
+        #expect(hoi.terms.map(\.text) == ["human-object interaction", "HOI"] && !hoi.matchAll && hoi.categories == ["cs.CV", "cs.RO"])
+        #expect(hoi.matches(title: "Zero-shot HOI", abstract: "") && !hoi.matches(title: "Cohoist", abstract: "other"))
+        let words = try #require(ArxivQueryTerms.parse("all:diffusion AND all:policy"))
+        #expect(words.matchAll && words.matches(title: "Diffusion", abstract: "a policy") && !words.matches(title: "Diffusion", abstract: ""))
+        let titles = try #require(ArxivQueryTerms.parse("(ti:Qwen OR ti:Kimi) AND cat:cs.CL"))
+        #expect(!titles.matches(title: "A study", abstract: "We use Qwen"))
+        #expect(ArxivQueryTerms.parse("au:Bengio") == nil && ArxivQueryTerms.parse("abs:a ANDNOT abs:b") == nil && ArxivQueryTerms.parse("cat:cs.CV") == nil)
+        // 内置方向都能转换
+        for t in ResearchTopic.defaults { #expect(ArxivQueryTerms.parse(t.arxivSearchQuery!) != nil) }
+    }
+
+    @Test("OpenAlex 地址：只限 arXiv 来源，不带任何个人信息；特殊符号不会破坏过滤条件")
+    func openAlexURL() throws {
+        let q = try #require(ArxivQueryTerms.parse(#"abs:"a, b|c" OR abs:HOI"#))
+        let u = ArxivFallback.openAlexURL(q, since: Date(timeIntervalSince1970: 1_790_000_000), page: 2)
+        let items = Dictionary(uniqueKeysWithValues: URLComponents(url: u, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value ?? "") })
+        #expect(items["filter"] == #"title_and_abstract.search:"a  b c"|"HOI",locations.source.id:S4306400194,from_publication_date:2026-09-21"#)
+        #expect(items["mailto"] == nil && items["api_key"] == nil && items["cursor"] == nil && items["page"] == "2")
+    }
+
+    @Test("OpenAlex：还原摘要；修订日期和将来日期按编号改回首次提交的月份")
+    func openAlexParse() throws {
+        let now = RadarSources.dayFormatter.date(from: "2026-12-02")!
+        let json = #"{"meta":{"count":431},"results":[{"title":"A  Title","publication_date":"2026-12-07","locations":[{"landing_page_url":null},{"landing_page_url":"https://arxiv.org/abs/2611.30607"}],"authorships":[{"author":{"display_name":"Li Wei"}}],"abstract_inverted_index":{"We":[0],"HOI":[2],"study":[1]}},{"title":"旧论文","publication_date":"2026-11-22","locations":[{"landing_page_url":"http://arxiv.org/abs/2603.07516"}]},{"title":"不在 arXiv","publication_date":"2026-11-22","locations":[]}]}"#
+        let (list, total) = try #require(ArxivFallback.parseOpenAlex(Data(json.utf8), now: now))
+        #expect(total == 431 && list.map(\.id.base) == ["2611.30607", "2603.07516"])
+        #expect(list[0].title == "A Title" && list[0].abstract == "We study HOI" && list[0].authors == ["Li Wei"])
+        #expect(list.map { RadarSources.dayFormatter.string(from: $0.published!) } == ["2026-11-30", "2026-03-31"])
+        // 旧论文的新版本不算最近的论文
+        #expect(ArxivFallback.merge(list + list, since: now.addingTimeInterval(-30 * 86400)).map(\.id.base) == ["2611.30607"])
+        #expect(ArxivFallback.parseOpenAlex(Data("<html>".utf8), now: now) == nil)
+    }
+
+    @Test("OpenAlex 翻页：第二页被拒时保留第一页，并报告没取全")
+    func openAlexPaging() async throws {
+        let q = try #require(ArxivQueryTerms.parse("abs:HOI"))
+        let page = Data(#"{"meta":{"count":401},"results":[{"title":"HOI","publication_date":"2026-11-25","locations":[{"landing_page_url":"https://arxiv.org/abs/2611.30607"}]}]}"#.utf8)
+        let now = RadarSources.dayFormatter.date(from: "2026-12-02")!, since = now.addingTimeInterval(-30 * 86400)
+        let partial = await ArxivFallback.openAlex(q, since: since, now: now) { u in
+            if u.absoluteString.contains("&page=2") { throw HTTPError.status(401, u) }
+            return page
+        }
+        #expect(partial.list.count == 1 && partial.error is HTTPError)
+        let full = await ArxivFallback.openAlex(q, since: since, now: now) { _ in page }
+        #expect(full.list.count == 3 && full.error == nil)   // 401 篇 → 3 页
+        let bad = await ArxivFallback.openAlex(q, since: since, now: now) { _ in Data("<html>".utf8) }
+        #expect(bad.list.isEmpty && bad.error != nil)
+    }
+
+    @Test("arXiv RSS：只留新提交和交叉列出的，去掉摘要前缀和作者机构")
+    func rss() {
+        func entry(_ id: String, _ type: String) -> String {
+            "<entry><id>oai:arXiv.org:\(id)v1</id><title>T \(id)</title><summary>arXiv:\(id)v1 Announce Type: \(type) \nAbstract: We study HOI.</summary><category term=\"cs.CV\"/><category term=\"cs.RO\"/><published>2026-12-02T00:00:00-05:00</published><arxiv:announce_type>\(type)</arxiv:announce_type><dc:creator>Li Wei (NTU, SG), Ana Silva</dc:creator></entry>"
+        }
+        let xml = "<feed xmlns:arxiv=\"a\" xmlns:dc=\"d\">" + entry("2612.00001", "new") + entry("2601.00002", "replace") + entry("2612.00003", "cross") + "</feed>"
+        let r = AtomFeedParser.parseRSS(Data(xml.utf8))
+        #expect(r.map(\.id.base) == ["2612.00001", "2612.00003"])
+        #expect(r[0].abstract == "We study HOI." && r[0].authors == ["Li Wei", "Ana Silva"] && r[0].primaryCategory == "cs.CV" && r[0].published != nil)
+    }
+
+    @Test("摘要页：取出标题、作者、日期、分类")
+    func absPage() throws {
+        let html = #"<meta name="citation_title" content="HOI &amp; MLLM" /><meta name="citation_author" content="Rabasseda, Oriol" /><meta name="citation_author" content="Li, Wei" /><meta name="citation_date" content="2026/10/13" /><meta name="citation_abstract" content="Some  abstract." /><td class="tablecell subjects"><span class="primary-subject">Computer Vision and Pattern Recognition (cs.CV)</span>; Robotics (cs.RO)</td>"#
+        let m = try #require(ArxivFallback.parseAbsPage(html, id: ArxivID(base: "2610.18161")))
+        #expect(m.title == "HOI & MLLM" && m.authors == ["Oriol Rabasseda", "Wei Li"] && m.abstract == "Some abstract." && m.categories == ["cs.CV", "cs.RO"])
+        #expect(m.published.map(RadarSources.dayFormatter.string) == "2026-10-13")
+        #expect(ArxivFallback.parseAbsPage("<html>403</html>", id: ArxivID(base: "2610.18161")) == nil)
+    }
+}

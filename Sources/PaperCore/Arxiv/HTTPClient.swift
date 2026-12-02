@@ -120,7 +120,8 @@ public final class HTTPClient: @unchecked Sendable {
         return UInt64(pow(2.0, Double(attempt)) * 1_500_000_000)
     }
 
-    public func data(from url: URL) async throws -> (Data, HTTPURLResponse) {
+    /// - retryStatus: 遇到 429 / 5xx 是否自动重试
+    public func data(from url: URL, retryStatus: Bool = true) async throws -> (Data, HTTPURLResponse) {
         var req = URLRequest(url: url)
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         var attempt = 0
@@ -128,7 +129,7 @@ public final class HTTPClient: @unchecked Sendable {
             do {
                 let (data, resp) = try await session.data(for: req)
                 guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-                if Self.isRetryableStatus(http.statusCode) && attempt + 1 < Self.maxAttempts {
+                if retryStatus && Self.isRetryableStatus(http.statusCode) && attempt + 1 < Self.maxAttempts {
                     try await Task.sleep(nanoseconds: Self.backoff(attempt: attempt, response: http))
                     attempt += 1
                     continue

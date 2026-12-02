@@ -45,7 +45,7 @@ public enum RadarEngine {
         harvest.seenLinks = state.seenLinks
 
         enum Fetched: Sendable {
-            case arxiv([ArxivMetadata])
+            case arxiv(RadarSources.ArxivHarvest)
             case hf([RadarSources.HFDailyPaper])
             case feed(TopicSource, [RadarSources.FeedEntry])
             case models(TopicSource, [RadarSources.HFModel])
@@ -57,7 +57,7 @@ public enum RadarEngine {
         let results = await withTaskGroup(of: Fetched.self) { group -> [Fetched] in
             if topic.useArxiv, let q = topic.arxivSearchQuery {
                 group.addTask {
-                    do { return .arxiv(try await RadarSources.arxiv(query: q, since: since)) } catch { return .failed("arXiv", describe(error)) }
+                    do { return .arxiv(try await RadarSources.arxiv(query: q, since: since, cacheDir: cacheDir, now: now)) } catch { return .failed("arXiv", describe(error)) }
                 }
             }
             if topic.useHFDaily {
@@ -94,14 +94,16 @@ public enum RadarEngine {
             if byId[c.item.id] == nil { order.append(c.item.id) }
             byId[c.item.id] = c
         }
+        var arxivFallback = false
         var arxivCount = 0, hfCount = 0, postCount = 0, modelCount = 0
         var hfPapers: [RadarSources.HFDailyPaper] = []
 
         for r in results {
             switch r {
-            case .arxiv(let list):
-                arxivCount = list.count
-                for m in list {
+            case .arxiv(let got):
+                arxivCount = got.papers.count
+                if let n = got.note { harvest.warnings.append("arXiv " + n); arxivFallback = true }
+                for m in got.papers {
                     var it = RadarItem(id: RadarItem.id(arxiv: m.id.base), kind: .paper, title: RadarSources.stripLatex(m.title),
                                        url: "https://arxiv.org/abs/\(m.id.base)", source: "arXiv" + (m.primaryCategory.map { " · \($0)" } ?? ""))
                     it.authors = m.authors
@@ -185,7 +187,7 @@ public enum RadarEngine {
             hfCount += 1
         }
 
-        if topic.useArxiv { harvest.stats.append("arXiv \(arxivCount)") }
+        if topic.useArxiv { harvest.stats.append("arXiv \(arxivCount)" + (arxivFallback ? "（备用来源）" : "")) }
         if topic.useHFDaily { harvest.stats.append("HF 每日论文 \(hfPapers.count)（相关 \(hfCount)）") }
         if postCount > 0 { harvest.stats.append("文章 \(postCount)") }
         if modelCount > 0 { harvest.stats.append("新模型 \(modelCount)") }

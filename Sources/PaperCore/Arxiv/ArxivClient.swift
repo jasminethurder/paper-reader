@@ -26,12 +26,14 @@ public enum ArxivError: LocalizedError {
     case invalidInput(String)
     case notFound(String)
     case badResponse(String)
+    case unavailable(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidInput(let s): return "无法识别的 arXiv 链接或编号：\(s)"
         case .notFound(let s): return "arXiv 上找不到论文：\(s)"
         case .badResponse(let s): return "arXiv 返回了无法解析的数据：\(s)"
+        case .unavailable(let s): return s
         }
     }
 }
@@ -43,8 +45,10 @@ public enum ArxivClient {
     public static func fetchMetadata(_ id: ArxivID) async throws -> ArxivMetadata {
         var comps = URLComponents(string: apiBase)!
         comps.queryItems = [URLQueryItem(name: "id_list", value: id.versioned), URLQueryItem(name: "max_results", value: "1")]
-        let (data, resp) = try await HTTPClient.shared.data(from: comps.url!)
-        guard resp.statusCode == 200 else { throw HTTPError.status(resp.statusCode, comps.url!) }
+        let data: Data
+        do { data = try await ArxivGate.shared.data(from: comps.url!) } catch is ArxivBlocked {
+            return try await ArxivFallback.metadata(id)
+        }
         let entries = AtomFeedParser.parse(data)
         guard let first = entries.first else { throw ArxivError.notFound(id.versioned) }
         return first
@@ -69,9 +73,12 @@ public enum ArxivClient {
             URLQueryItem(name: "sortBy", value: sortByDate ? "submittedDate" : "relevance"),
             URLQueryItem(name: "sortOrder", value: "descending"),
         ]
-        let (data, resp) = try await HTTPClient.shared.data(from: comps.url!)
-        guard resp.statusCode == 200 else { throw HTTPError.status(resp.statusCode, comps.url!) }
-        return AtomFeedParser.parse(data)
+        do { return AtomFeedParser.parse(try await ArxivGate.shared.data(from: comps.url!)) } catch let blocked as ArxivBlocked {
+            // 备用来源没有分类和翻页，只在第一页、不限分类时使用
+            guard start == 0, !searchQuery.contains("cat:"),
+                  let list = try await ArxivFallback.search(searchQuery, max: max, sortByDate: sortByDate) else { throw blocked }
+            return list
+        }
     }
 
     public static func pdfURL(_ id: ArxivID) -> URL { URL(string: "https://arxiv.org/pdf/\(id.versioned)")! }
@@ -217,6 +224,19 @@ final class AtomFeedParser: NSObject, XMLParserDelegate {
     private var categories: [String] = []
     private var primary: String?
 
+    /// arXiv RSS（Atom 格式）：只留新提交和交叉列出的，去掉旧论文的修订
+    static func parseRSS(_ data: Data) -> [ArxivMetadata] {
+        let p = AtomFeedParser()
+        p.rss = true
+        let parser = XMLParser(data: data)
+        parser.delegate = p
+        parser.shouldProcessNamespaces = false
+        parser.parse()
+        return p.entries
+    }
+
+    private var rss = false
+
     static func parse(_ data: Data) -> [ArxivMetadata] {
         let p = AtomFeedParser()
         let parser = XMLParser(data: data)
@@ -249,10 +269,19 @@ final class AtomFeedParser: NSObject, XMLParserDelegate {
         switch elementName {
         case "name": if inAuthor { authors.append(Self.clean(value)) }
         case "author": inAuthor = false
-        case "id", "title", "summary", "published", "updated", "arxiv:comment", "arxiv:journal_ref", "arxiv:doi":
+        case "dc:creator":
+            // RSS 把作者写成一行，机构在括号里
+            authors = value.replacingOccurrences(of: #"\s*\([^()]*\)"#, with: "", options: .regularExpression)
+                .components(separatedBy: ", ").map(Self.clean).filter { !$0.isEmpty }
+        case "id", "title", "summary", "published", "updated", "arxiv:comment", "arxiv:journal_ref", "arxiv:doi", "arxiv:announce_type":
             if !inAuthor { f[elementName] = value }
         case "entry":
             inEntry = false
+            if rss {
+                guard ["new", "cross"].contains(f["arxiv:announce_type"] ?? "") else { text = ""; return }
+                // “arXiv:2612.00006v1 Announce Type: new Abstract: …”
+                if let s = f["summary"], let r = s.range(of: "Abstract:") { f["summary"] = String(s[r.upperBound...]) }
+            }
             if let idStr = f["id"], !idStr.contains("api/errors"), let id = ArxivID.parse(idStr), let title = f["title"], title != "Error" {
                 let iso = ISO8601DateFormatter()
                 entries.append(ArxivMetadata(
