@@ -583,8 +583,10 @@ public final class TranslationPipeline: @unchecked Sendable {
             _ = try writeMain(original, project: project, engine: engine)
             let r = await LatexCompiler.compile(dir: buildMainDir(project), mainName: project.mainName, engine: engine, toolchain: tc, hadBbl: project.hasBbl)
             try Task.checkCancellation()
-            log("原文编译（\(engine.rawValue)）：\(r.succeeded ? "成功" : "失败")，\(r.pageCount) 页，\(r.errors.count) 个错误，\(String(format: "%.1f", r.duration))s")
-            if r.succeeded {
+            let truncated = r.succeeded ? truncation(r) : nil
+            log("原文编译（\(engine.rawValue)）：\(r.succeeded ? (truncated == nil ? "成功" : "不完整") : "失败")，\(r.pageCount) 页，\(r.errors.count) 个错误，\(String(format: "%.1f", r.duration))s")
+            if let truncated { log("  \(truncated)，改试其他引擎") }
+            if r.succeeded && truncated == nil {
                 let errors = Set(r.errors.map(Self.normalizeError))
                 let cache = BaselineCache(key: key, engine: engine, errors: Array(errors), fonts: fonts)
                 try? FileManager.default.ensureDirectory(files.logsDir)
@@ -594,6 +596,18 @@ public final class TranslationPipeline: @unchecked Sendable {
             try? r.log.write(to: files.logsDir.appendingPathComponent("baseline-\(engine.rawValue).log"), atomically: true, encoding: .utf8)
         }
         return (nil, [])
+    }
+
+    /// 编译出了 PDF，但明显不完整（TeX 因错误太多中途停止，或页数远少于原文）时返回说明
+    func truncation(_ r: CompileResult) -> String? {
+        if r.log.contains("That makes 100 errors") || r.log.contains("Emergency stop") {
+            return "编译中途因错误过多停止，只生成了 \(r.pageCount) 页"
+        }
+        let original = LatexCompiler.pageCount(files.originalPDF)
+        if original >= 4 && r.pageCount * 2 < original {
+            return "只生成了 \(r.pageCount) 页（原文 \(original) 页），编译中途出错"
+        }
+        return nil
     }
 
     public func build(_ doc: inout SegmentedDocument, project: LatexProject, engine: TeXEngine, baselineErrors: Set<String>, fractionRange: ClosedRange<Double>) async throws -> CompileResult? {
@@ -713,10 +727,13 @@ public final class TranslationPipeline: @unchecked Sendable {
 
         if let engine {
             let r = try await build(&doc, project: project, engine: engine, baselineErrors: baseErrors, fractionRange: 0.86...0.98)
-            if let r, let pdf = r.pdf {
+            if let r, let pdf = r.pdf, truncation(r) == nil {
                 try? FileManager.default.copyReplacing(pdf, to: files.translatedPDF)
                 outcome.pdf = files.translatedPDF
                 outcome.engine = engine
+            } else if let r, let t = truncation(r) {
+                log("中文 PDF \(t)，不使用")
+                outcome.message = "中文 PDF \(t)。可查看编译日志，或使用“让 Codex 修复编译”。"
             } else {
                 outcome.message = "中文 PDF 编译失败，可查看编译日志，或使用“AI 修复编译”。"
             }
@@ -754,12 +771,15 @@ public final class TranslationPipeline: @unchecked Sendable {
             throw PipelineError.aborted(cjkProblems.isEmpty ? "当前 TeX 环境无法编译这篇论文" : "中文排版环境有问题：" + cjkProblems.joined(separator: "；"))
         }
         let r = try await build(&doc, project: project, engine: engine, baselineErrors: baseErrors, fractionRange: 0.1...0.98)
-        if let pdf = r?.pdf {
+        outcome.message = cjkProblems.last
+        if let r, let pdf = r.pdf, truncation(r) == nil {
             try? FileManager.default.copyReplacing(pdf, to: files.translatedPDF)
             outcome.pdf = files.translatedPDF
             outcome.engine = engine
+        } else if let r, let t = truncation(r) {
+            log("中文 PDF \(t)，不使用")
+            outcome.message = "中文 PDF \(t)。可查看编译日志，或使用“让 Codex 修复编译”。"
         }
-        outcome.message = cjkProblems.last
         try save(doc)
         BilingualExporter.export(doc, to: files.bilingual, sourceDir: files.sourceDir, buildDir: buildMainDir(project))
         outcome.total = doc.units.count

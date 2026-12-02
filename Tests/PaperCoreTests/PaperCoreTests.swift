@@ -661,6 +661,20 @@ struct CJKFontInjectTests {
         #expect(!LatexInjector.inject(tex, engine: .pdflatex, options: TypesetOptions(fonts: fonts)).contains("fontopts"))
     }
 
+    @Test func pdftexOnlySettingsUnderXeLaTeX() {
+        // WorldLeague 的写法：\documentclass 之前就设置 \pdfminorversion；axessibility 在 XeLaTeX 下也会用 \pdfglyphtounicode
+        let tex = "\\pdfminorversion=7\\relax\n\\pdfoutput=1 % for arXiv\n\\documentclass{article}\n\\AddToHook{package/axessibility/after}{\\pdfminorversion=7\\relax}\n\\begin{document}\nx\n\\end{document}\n"
+        let x = LatexInjector.inject(tex, engine: .xelatex, options: TypesetOptions(fonts: fonts))
+        #expect(x.hasPrefix("%% ===== PaperReader：XeLaTeX 下补上 pdfTeX"))
+        #expect(x.contains("\\ifdefined\\pdfglyphtounicode\\else\\def\\pdfglyphtounicode#1#2{}\\fi"))
+        #expect(!x.contains("\\pdfminorversion=7\\relax\n\\documentclass"))   // 单独一行的设置删掉
+        #expect(!x.contains("\\pdfoutput=1"))
+        #expect(x.contains("{\\pdfminorversion=7\\relax}"))                        // 宏里的留着，靠补上的定义
+        #expect(!x.contains("\\newcount\\pdfoutput"))
+        let p = LatexInjector.inject(tex, engine: .pdflatex, options: TypesetOptions(fonts: fonts))
+        #expect(!p.contains("XeLaTeX 下补上") && p.hasPrefix("\\pdfminorversion=7\\relax"))
+    }
+
     @Test func detectsFailedCJKFonts() {
         // 真实日志片段（XCharter 设置了 Extension=.otf 后），含 79 字符硬换行
         let log = """

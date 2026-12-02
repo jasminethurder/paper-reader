@@ -76,12 +76,36 @@ public struct TypesetOptions: Codable, Hashable, Sendable {
 
 public enum LatexInjector {
     static let pdfPrimitiveLine = try! NSRegularExpression(
-        pattern: #"^[ \t]*\\(pdfoutput|pdfminorversion|pdfsuppresswarningpagegroup|pdfcompresslevel|pdfobjcompresslevel|pdfimageresolution|pdfpkresolution|pdfgentounicode|pdfinclusioncopyfonts)\s*=?\s*\d*[ \t]*$"#,
+        pattern: #"^[ \t]*\\(pdfoutput|pdfminorversion|pdfoptionpdfminorversion|pdfsuppresswarningpagegroup|pdfcompresslevel|pdfobjcompresslevel|pdfimageresolution|pdfpkresolution|pdfgentounicode|pdfinclusioncopyfonts)\s*=?\s*\d*[ \t]*(\\relax)?[ \t]*(%.*)?$"#,
         options: [.anchorsMatchLines])
     static let pdftexOption = try! NSRegularExpression(pattern: #"(\\(?:usepackage|documentclass|RequirePackage|PassOptionsToPackage)\s*\[[^\]]*?)\bpdftex\b,?"#)
 
     /// 注入内容的版本（改动注入方式时加一，让“原文编译检查”的缓存失效）
-    public static let version = 2
+    public static let version = 3
+
+    /// XeLaTeX 下没有 pdfTeX 的输出设置命令，但论文或宏包可能直接使用（例如 axessibility 的 accsupp 模式会设置
+    /// \pdfcompresslevel、读入 glyphtounicode.tex），每处都报“未定义”，错误多到 100 个时 TeX 直接停止，只剩一页空白。
+    /// 这些命令只影响 pdfTeX 怎样写 PDF，对 XeLaTeX 没有意义：补上空的定义（放在文件最前面，\documentclass 之前也可能用到）。
+    /// 不补 \pdfoutput：有些宏包靠它是否存在判断是不是 pdfTeX。
+    static let pdftexShims = """
+    %% ===== PaperReader：XeLaTeX 下补上 pdfTeX 专有的输出设置命令 =====
+    \\ifdefined\\XeTeXversion
+    \\ifdefined\\pdfminorversion\\else\\newcount\\pdfminorversion\\fi
+    \\ifdefined\\pdfoptionpdfminorversion\\else\\newcount\\pdfoptionpdfminorversion\\fi
+    \\ifdefined\\pdfcompresslevel\\else\\newcount\\pdfcompresslevel\\fi
+    \\ifdefined\\pdfobjcompresslevel\\else\\newcount\\pdfobjcompresslevel\\fi
+    \\ifdefined\\pdfgentounicode\\else\\newcount\\pdfgentounicode\\fi
+    \\ifdefined\\pdfsuppresswarningpagegroup\\else\\newcount\\pdfsuppresswarningpagegroup\\fi
+    \\ifdefined\\pdfinclusioncopyfonts\\else\\newcount\\pdfinclusioncopyfonts\\fi
+    \\ifdefined\\pdfimageresolution\\else\\newcount\\pdfimageresolution\\fi
+    \\ifdefined\\pdfpkresolution\\else\\newcount\\pdfpkresolution\\fi
+    \\ifdefined\\pdfglyphtounicode\\else\\def\\pdfglyphtounicode#1#2{}\\fi
+    \\ifdefined\\pdfinterwordspaceon\\else\\def\\pdfinterwordspaceon{}\\fi
+    \\ifdefined\\pdfinterwordspaceoff\\else\\def\\pdfinterwordspaceoff{}\\fi
+    \\fi
+    %% ===== 结束 =====
+
+    """
 
     /// 有些模板会全局设置 fontspec 的默认选项，例如 XCharter 宏包（Google / DeepMind 模板）在 XeLaTeX 下设置
     /// \defaultfontfeatures{Extension=.otf}，之后的中文字体会被当成文件名“Songti SC.otf”查找而找不到，全文变成方块。
@@ -167,6 +191,7 @@ public enum LatexInjector {
         var out = s
         let idx = out.utf8.index(out.utf8.startIndex, offsetBy: insertAt)
         out.insert(contentsOf: block, at: idx)
+        if engine != .pdflatex { out = pdftexShims + out }
         if engine == .pdflatex {
             if let r = out.range(of: "\\begin{document}") {
                 out.replaceSubrange(r, with: "\\begin{document}\\begin{CJK}{UTF8}{gbsn}")
