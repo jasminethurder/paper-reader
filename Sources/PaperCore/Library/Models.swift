@@ -211,14 +211,18 @@ public struct PaperCollection: Codable, Identifiable, Hashable, Sendable {
     public var name: String
     public var icon: String
     public var colorHex: String
+    /// 在同级文件夹中的顺序
     public var order: Int
+    /// 上级文件夹（nil = 顶层；旧数据没有这个字段）
+    public var parentId: String?
 
-    public init(id: String = UUID().uuidString, name: String, icon: String = "folder", colorHex: String = "#5B7CFA", order: Int = 0) {
+    public init(id: String = UUID().uuidString, name: String, icon: String = "folder", colorHex: String = "#5B7CFA", order: Int = 0, parentId: String? = nil) {
         self.id = id
         self.name = name
         self.icon = icon
         self.colorHex = colorHex
         self.order = order
+        self.parentId = parentId
     }
 }
 

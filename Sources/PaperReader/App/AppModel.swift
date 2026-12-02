@@ -5,6 +5,8 @@ import PaperCore
 
 enum SidebarItem: Hashable {
     case all, recent, starred, translated
+    /// 没有放进任何文件夹的论文
+    case unfiled
     case status(ReadingStatus)
     case collection(String)
     case tag(String)
@@ -70,7 +72,7 @@ final class JobState: Identifiable {
 
 /// 侧边栏各项的数量（一次遍历算出全部，代替每项各遍历一次）
 struct SidebarCounts {
-    var all = 0, recent = 0, starred = 0, translated = 0
+    var all = 0, recent = 0, starred = 0, translated = 0, unfiled = 0
     var status: [ReadingStatus: Int] = [:]
     var collection: [String: Int] = [:]
     var tag: [String: Int] = [:]
@@ -82,6 +84,7 @@ struct SidebarCounts {
         case .recent: return recent
         case .starred: return starred
         case .translated: return translated
+        case .unfiled: return unfiled
         case .status(let s): return status[s] ?? 0
         case .collection(let c): return collection[c] ?? 0
         case .tag(let t): return tag[t] ?? 0
@@ -89,6 +92,13 @@ struct SidebarCounts {
         case .topic: return 0
         }
     }
+}
+
+/// 新建文件夹：放在哪个文件夹下面，建好后把哪些论文移进去
+struct FolderDraft: Identifiable {
+    let id = UUID()
+    var parentId: String?
+    var paperIds: Set<String> = []
 }
 
 /// 排队等待翻译的论文
@@ -205,6 +215,14 @@ final class AppModel {
     }
     var selection: Set<String> = []
     var searchText = ""
+    /// 列表分组方式（默认按文件夹；还没有归类时自动显示为不分组）
+    var grouping: PaperGrouping = UserDefaults.standard.string(forKey: "list.grouping").flatMap(PaperGrouping.init) ?? .folder {
+        didSet { UserDefaults.standard.set(grouping.rawValue, forKey: "list.grouping") }
+    }
+    /// 正在新建的文件夹
+    var folderDraft: FolderDraft?
+    /// 正在自动归类
+    var organize: OrganizeRequest?
     var sort: PaperSort = .added {
         didSet { if sort != oldValue { refreezeOpenedOrder() } }
     }
@@ -482,7 +500,13 @@ final class AppModel {
         case .starred: list = list.filter(\.starred)
         case .translated: list = list.filter { $0.translation.status == .done }
         case .status(let s): list = list.filter { $0.status == s }
-        case .collection(let c): list = list.filter { $0.collections.contains(c) }
+        case .unfiled:
+            let known = Set(index.collections.map(\.id))
+            list = list.filter { known.isDisjoint(with: $0.collections) }
+        case .collection(let c):
+            // 包含子文件夹里的论文
+            let scope = index.folderScope(c)
+            list = list.filter { !scope.isDisjoint(with: $0.collections) }
         case .tag(let t): list = list.filter { $0.tags.contains(t) }
         case .smart(let id):
             if let sc = index.smartCollections.first(where: { $0.id == id }) {
@@ -525,12 +549,16 @@ final class AppModel {
     func sidebarCounts() -> SidebarCounts {
         var c = SidebarCounts()
         c.all = papers.count
+        let ancestors = Dictionary(index.collections.map { ($0.id, index.folderAncestors($0.id)) }, uniquingKeysWith: { a, _ in a })
         for p in papers {
             if p.lastOpenedAt != nil { c.recent += 1 }
             if p.starred { c.starred += 1 }
             if p.translation.status == .done { c.translated += 1 }
             c.status[p.status, default: 0] += 1
-            for col in p.collections { c.collection[col, default: 0] += 1 }
+            // 子文件夹里的论文也算进上级，每篇只算一次
+            let inFolders = Set(p.collections.flatMap { ancestors[$0] ?? [] })
+            if inFolders.isEmpty { c.unfiled += 1 }
+            for f in inFolders { c.collection[f, default: 0] += 1 }
             for t in p.tags { c.tag[t, default: 0] += 1 }
         }
         for sc in index.smartCollections {
@@ -585,29 +613,110 @@ final class AppModel {
         for id in pendingReadingPromotion { commitOpened(id) }
     }
 
-    // MARK: 分类与标签
+    // MARK: 文件夹与标签
 
-    func addCollection(name: String, icon: String = "folder", color: String = Palette.collectionColors[0]) {
-        let c = PaperCollection(name: name, icon: icon, colorHex: color, order: (index.collections.map(\.order).max() ?? 0) + 1)
+    /// 新建文件夹，并把 papers 移进去
+    func addFolder(_ c: PaperCollection, papers ids: Set<String> = []) {
+        var c = c
+        c.order = (index.folderChildren(of: c.parentId).map(\.order).max() ?? -1) + 1
         index.collections.append(c)
         store.saveIndex(index)
+        if !ids.isEmpty { movePapers(ids, to: c.id) }
     }
 
+    /// 保存编辑；上级变了就移过去（不能移进自己的下级）
     func updateCollection(_ c: PaperCollection) {
-        if let i = index.collections.firstIndex(where: { $0.id == c.id }) { index.collections[i] = c; store.saveIndex(index) }
+        guard let i = index.collections.firstIndex(where: { $0.id == c.id }) else { return }
+        let oldParent = index.folderParent(c.id)
+        var new = c
+        new.parentId = oldParent
+        index.collections[i] = new
+        if c.parentId != oldParent { index.moveFolder(c.id, into: c.parentId) }
+        store.saveIndex(index)
     }
 
+    func moveFolder(_ id: String, into parent: String?, before: String? = nil) {
+        index.moveFolder(id, into: parent, before: before)
+        store.saveIndex(index)
+    }
+
+    /// 删除文件夹：论文不会删除，和子文件夹一起移到上一级（可撤销）
     func deleteCollection(_ id: String) {
-        index.collections.removeAll { $0.id == id }
+        guard let c = index.collections.first(where: { $0.id == id }) else { return }
+        let oldFolders = index.collections
+        let members = papers.filter { $0.collections.contains(id) }
+        let before = members.map { ($0.id, $0.collections) }
+        let parent = index.removeFolder(id)
         store.saveIndex(index)
-        for p in papers where p.collections.contains(id) { update(p.id) { $0.collections.removeAll { $0 == id } } }
-        if sidebar == .collection(id) { sidebar = .all }
+        for p in members {
+            update(p.id) { q in
+                q.collections.removeAll { $0 == id }
+                if let parent, !q.collections.contains(parent) { q.collections.append(parent) }
+            }
+        }
+        if sidebar == .collection(id) { sidebar = parent.map { .collection($0) } ?? .all }
+        toast("已删除文件夹「\(c.name)」" + (members.isEmpty ? "" : "，\(members.count) 篇论文移到" + (parent == nil ? "未归类" : "上一级")), actionLabel: "撤销") { [weak self] in
+            guard let self else { return }
+            index.collections = oldFolders
+            store.saveIndex(index)
+            for (pid, cols) in before { update(pid) { $0.collections = cols } }
+        }
     }
 
-    func moveCollections(from: IndexSet, to: Int) {
-        index.collections.move(fromOffsets: from, toOffset: to)
-        for i in index.collections.indices { index.collections[i].order = i }
+    /// 移到文件夹（nil = 未归类），离开原来的文件夹；可撤销
+    func movePapers(_ ids: Set<String>, to folder: String?) {
+        let target = folder.map { [$0] } ?? []
+        let before = ids.compactMap { id in paper(id).map { (id, $0.collections) } }.filter { $0.1 != target }
+        guard !before.isEmpty else { return }
+        for (id, _) in before { update(id) { $0.collections = target } }
+        let name = folder.flatMap { f in index.collections.first { $0.id == f }?.name } ?? "未归类"
+        toast(before.count == 1 ? "已移到「\(name)」" : "\(before.count) 篇已移到「\(name)」", actionLabel: "撤销") { [weak self] in
+            for (id, cols) in before { self?.update(id) { $0.collections = cols } }
+        }
+    }
+
+    /// 没有放进任何文件夹的论文
+    var unfiledIds: [String] {
+        let known = Set(index.collections.map(\.id))
+        return papers.filter { known.isDisjoint(with: $0.collections) }.sorted { $0.addedAt > $1.addedAt }.map(\.id)
+    }
+
+    /// 应用自动归类的方案：新建需要的文件夹，把论文移过去；可整体撤销
+    func applyOrganize(_ items: [FolderSuggestion]) {
+        let todo = items.filter { !$0.path.isEmpty && paper($0.paperId) != nil }
+        guard !todo.isEmpty else { return }
+        let before = todo.compactMap { it in paper(it.paperId).map { (it.paperId, $0.collections) } }
+        var created: [String] = []
+        for it in todo {
+            let r = index.ensureFolder(it.path, palette: Palette.collectionColors)
+            created += r.created
+            if let f = r.id { update(it.paperId) { $0.collections = [f] } }
+        }
         store.saveIndex(index)
+        if grouping == .none { grouping = .folder }
+        sidebar = .all
+        toast("已归类 \(todo.count) 篇" + (created.isEmpty ? "" : "，新建 \(created.count) 个文件夹"), actionLabel: "撤销") { [weak self] in
+            guard let self else { return }
+            for (pid, cols) in before { update(pid) { $0.collections = cols } }
+            // 只删掉这次新建、现在仍然空着的文件夹（从里到外）
+            for f in created.reversed() where index.folderChildren(of: f).isEmpty && !papers.contains(where: { $0.collections.contains(f) }) {
+                index.removeFolder(f)
+            }
+            store.saveIndex(index)
+        }
+    }
+
+    /// 拖放到文件夹：移动；按住 ⌥ 时同时放入，不离开原来的文件夹
+    func dropPapers(_ items: [String], on folder: String?) -> Bool {
+        let ids = Set(items.filter { paper($0) != nil })
+        guard !ids.isEmpty else { return false }
+        if let folder, NSEvent.modifierFlags.contains(.option) {
+            for id in ids { update(id) { if !$0.collections.contains(folder) { $0.collections.append(folder) } } }
+            toast("已同时放入「\(index.collections.first { $0.id == folder }?.name ?? "")」")
+        } else {
+            movePapers(ids, to: folder)
+        }
+        return true
     }
 
     func toggleCollection(_ cid: String, for ids: Set<String>) {

@@ -41,6 +41,13 @@ struct ContentView: View {
             AddPaperView(prefill: model.addSheetPrefill)
                 .environment(model)
         }
+        .sheet(item: $model.organize) { OrganizeView(request: $0).environment(model) }
+        .sheet(item: $model.folderDraft) { d in
+            CollectionEditor(collection: PaperCollection(name: "", icon: "folder", colorHex: Palette.collectionColors.randomElement()!, parentId: d.parentId), isNew: true) {
+                model.addFolder($0, papers: d.paperIds)
+            }
+            .environment(model)
+        }
         .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $dropTargeted) { providers in
             handleDrop(providers)
         }
@@ -342,12 +349,9 @@ struct MultiSelectionView: View {
             Image(systemName: "square.stack.3d.up").font(.system(size: 40)).foregroundStyle(.secondary)
             Text("已选择 \(model.selection.count) 篇论文").font(.title3.weight(.semibold))
             HStack {
-                Menu("加入分类") {
-                    ForEach(model.index.collections) { c in
-                        Button(c.name) { model.toggleCollection(c.id, for: model.selection) }
-                    }
-                }
-                .fixedSize()
+                Menu("移到文件夹") { MoveToFolderItems(ids: model.selection) }
+                    .fixedSize()
+                Button("自动归类…") { model.organize = OrganizeRequest(paperIds: model.selection.sorted()) }
                 Button("全部翻译") {
                     for id in model.selection.sorted() { model.translate(id) }
                     let queued = model.selection.filter { model.queuePosition($0) != nil }.count

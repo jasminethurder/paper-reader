@@ -229,10 +229,18 @@ case "align":
     if !missing.isEmpty { print("未找到：\(missing)") }
 
 case "radar":
-    // prtool radar [方向 ID 或名称] [--days N] [--top N] [--prompt]
+    // prtool radar [方向 ID 或名称] [--days N] [--top N] [--prompt] [--topics <topics.json>]
+    // --topics：从方向配置文件读取（例如文献库的 radar/topics.json），默认用内置的三个方向
     let key = args.count >= 2 && !args[1].hasPrefix("--") ? args[1] : nil
-    let topics = ResearchTopic.defaults.filter { t in key.map { t.id.contains($0) || t.name.contains($0) } ?? true }
-    guard !topics.isEmpty else { fail("没有这个方向，可选：\(ResearchTopic.defaults.map(\.id).joined(separator: ", "))") }
+    var pool = ResearchTopic.defaults
+    if let path = option("--topics") {
+        guard let data = FileManager.default.contents(atPath: path), let list = try? JSONDecoder().decode([ResearchTopic].self, from: data) else {
+            fail("读不了方向配置：\(path)")
+        }
+        pool = list
+    }
+    let topics = pool.filter { t in key.map { t.id.contains($0) || t.name.contains($0) } ?? true }
+    guard !topics.isEmpty else { fail("没有这个方向，可选：\(pool.map(\.id).joined(separator: ", "))") }
     let cache = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("prtool-radar-cache")
     let top = option("--top").flatMap(Int.init) ?? 15
     for var t in topics {
@@ -251,6 +259,32 @@ case "radar":
         if args.contains("--prompt") {
             print("\n--- AI 精选提示词 ---\n" + Prompts.radarCuration(topic: t, candidates: Array(h.candidates.prefix(40)), library: []))
         }
+    }
+
+case "organize":
+    // prtool organize <文献库目录> [--hint 要求] [--prompt]：让 Codex 给未归类的论文出归类方案（只打印，不改动文献库）
+    guard args.count >= 2 else { fail("用法：prtool organize <文献库目录> [--hint 要求] [--prompt]") }
+    let lib = URL(fileURLWithPath: args[1])
+    let ix = FileManager.default.contents(atPath: lib.appendingPathComponent("library.json").path)
+        .flatMap { try? JSONDecoder().decode(LibraryIndex.self, from: $0) } ?? LibraryIndex()
+    let known = Set(ix.collections.map(\.id))
+    let dirs = (try? FileManager.default.contentsOfDirectory(at: lib.appendingPathComponent("papers"), includingPropertiesForKeys: nil)) ?? []
+    let unfiled = dirs.compactMap { d in FileManager.default.contents(atPath: d.appendingPathComponent("paper.json").path) }
+        .compactMap { try? JSONDecoder.iso.decode(Paper.self, from: $0) }
+        .filter { known.isDisjoint(with: $0.collections) }
+        .sorted { $0.id < $1.id }
+    print("未归类 \(unfiled.count) 篇")
+    if args.contains("--prompt") {
+        print(Prompts.organizeRequest(papers: unfiled, existing: ix.folderTree().map { ix.folderNames($0.id) }, interests: ResearchTopic.defaults.map(\.name), hint: option("--hint") ?? ""))
+    } else if !unfiled.isEmpty {
+        let t0 = Date()
+        let plan = try await Organizer.plan(papers: unfiled, index: ix, interests: ResearchTopic.defaults.map(\.name), hint: option("--hint") ?? "",
+                                            model: option("--model"), effort: option("--effort") ?? "low")
+        for (path, items) in Dictionary(grouping: plan, by: \.path).sorted(by: { $0.key.joined() < $1.key.joined() }) {
+            print("\n" + (path.isEmpty ? "（拿不准）" : path.joined(separator: " / ") + (ix.findFolder(path) == nil ? "  [新建]" : "")))
+            for s in items { print("  - \(unfiled.first { $0.id == s.paperId }!.displayTitle.prefix(80))  ← \(s.reason)") }
+        }
+        print(String(format: "\n用时 %.0f 秒", Date().timeIntervalSince(t0)))
     }
 
 case "models":

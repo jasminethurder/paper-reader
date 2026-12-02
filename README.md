@@ -71,7 +71,9 @@ app 会从登录 shell 读取 PATH 与 HTTPS_PROXY，因此通过 nvm 安装的 
 - 翻译流水线：展开 `\input` → 按段落切分 → 公式/引用/标签用 `[[Mn]]` 占位符保护 → 术语表 → 并发批量翻译 → 校验与重试 → 编译；编译出错时自动把出错段落回退为原文再编译
 - AI 精读（创新点、方法、实验、局限、术语、阅读建议），流式输出
 - 论文对话：模型与思考强度来自 Codex 的模型列表，可联网搜索，PDF 中右键「问 Codex」
-- 文献管理：分类、标签、阅读状态、收藏、评分、搜索、arXiv 搜索、BibTeX、本地 PDF 导入、剪贴板检测
+- 文件夹：可以嵌套；「全部论文」按文件夹分段显示（也可按年份、阅读状态、arXiv 分类分组），点标题收起。把论文拖到文件夹就是移动，按住 ⌥ 则同时放入；移动和删除文件夹都可撤销，删除文件夹不会删论文
+- 自动归类：Codex 根据标题和摘要给未归类（或选中）的论文建议文件夹，优先用已有的；可以先写要求（如「按方法分」），预览、修改后点「应用」才生效，可整体撤销
+- 文献管理：标签、阅读状态、收藏、评分、搜索、arXiv 搜索、BibTeX、本地 PDF 导入、剪贴板检测
 - 列表筛选（年份、阅读状态、是否已翻译、评分、收藏），搜索词 + 筛选可存为侧边栏中的智能分类
 - 翻译队列：限制同时翻译的篇数（设置 → 翻译），其余排队；任务中心可暂停 / 继续、调整顺序，失败的任务可一键重试
 - 标注：高亮 / 下划线 / 批注（存为 JSON，不修改 PDF），可导出到 Markdown 笔记
@@ -103,6 +105,7 @@ swift build --product prtool
 .build/debug/prtool translate /tmp/p --effort low
 .build/debug/prtool align /tmp/p             # 对照模式的段落对齐（需要 original.pdf 与 translated.pdf）
 .build/debug/prtool radar vla --days 14      # 领域追踪：抓取并按规则排序（vla / llm / agentic，--posts 只看文章与新模型，--prompt 打印 AI 精选提示词）
+.build/debug/prtool organize <文献库目录>       # 自动归类试运行：只打印 Codex 给未归类论文的方案，不改动文献库（--prompt 只看提示词）
 scripts/demo/make_demo.sh                    # 重新录制、合成 README 里的演示动图（说明见 scripts/demo/README.md）
 ```
 

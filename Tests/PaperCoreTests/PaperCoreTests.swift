@@ -698,3 +698,139 @@ struct CJKFontInjectTests {
         #expect(!CJKDoctor.isFontLoadError("main.tex:12: Undefined control sequence.\nl.12 \\foo 中文", fonts: fonts))
     }
 }
+
+@Suite("文件夹")
+struct FolderTests {
+    /// 机器人(VLA(π 系列), 仿真)、大模型
+    func sample() -> LibraryIndex {
+        var ix = LibraryIndex()
+        ix.collections = [
+            PaperCollection(id: "llm", name: "大模型", order: 1),
+            PaperCollection(id: "robot", name: "机器人", order: 0),
+            PaperCollection(id: "sim", name: "仿真", order: 1, parentId: "robot"),
+            PaperCollection(id: "vla", name: "VLA", order: 0, parentId: "robot"),
+            PaperCollection(id: "pi", name: "π 系列", order: 0, parentId: "vla"),
+        ]
+        return ix
+    }
+
+    func paper(_ id: String, _ folders: [String], year: Int? = nil, category: String? = nil) -> Paper {
+        var p = Paper(id: id, origin: .arxiv, title: id)
+        p.collections = folders
+        p.primaryCategory = category
+        if let year { p.published = Calendar(identifier: .gregorian).date(from: DateComponents(year: year, month: 6, day: 15)) }
+        return p
+    }
+
+    @Test("旧的 library.json（没有上级字段）照常读取，都在顶层")
+    func legacyIndex() throws {
+        let json = ##"{"version":1,"collections":[{"id":"a","name":"待精读","icon":"bookmark","colorHex":"#E5609B","order":0},{"id":"b","name":"我的方向","icon":"brain","colorHex":"#5B7CFA","order":1}],"tagColors":{}}"##
+        let ix = try JSONDecoder().decode(LibraryIndex.self, from: Data(json.utf8))
+        #expect(ix.folderTree().map(\.id) == ["a", "b"])
+        #expect(ix.folderTree().allSatisfy { $0.depth == 0 && !$0.hasChildren })
+        // 写出再读回，嵌套关系保留
+        var nested = ix
+        nested.moveFolder("b", into: "a")
+        let back = try JSONDecoder().decode(LibraryIndex.self, from: JSONEncoder().encode(nested))
+        #expect(back.folderPath("b") == "待精读 / 我的方向")
+    }
+
+    @Test("树的顺序、层级、收起、路径和范围")
+    func tree() {
+        let ix = sample()
+        #expect(ix.folderTree().map(\.id) == ["robot", "vla", "pi", "sim", "llm"])
+        #expect(ix.folderTree().map(\.depth) == [0, 1, 2, 1, 0])
+        #expect(ix.folderTree(collapsed: ["vla"]).map(\.id) == ["robot", "vla", "sim", "llm"])
+        #expect(ix.folderTree(collapsed: ["vla"])[1].hasChildren)
+        #expect(ix.folderPath("pi") == "机器人 / VLA / π 系列")
+        #expect(ix.folderScope("vla") == ["vla", "pi"])
+    }
+
+    @Test("上级丢失或互相包含时仍然看得到每个文件夹")
+    func brokenParents() {
+        var ix = sample()
+        ix.collections[0].parentId = "不存在"
+        ix.collections[1].parentId = "pi"   // robot → pi → vla → robot
+        #expect(Set(ix.folderTree().map(\.id)) == ["llm", "robot", "sim", "vla", "pi"])
+        #expect(ix.folderTree().count == 5)
+    }
+
+    @Test("移动：不能移进自己的下级；同级内排序")
+    func move() {
+        var ix = sample()
+        ix.moveFolder("robot", into: "pi")
+        #expect(ix.folderParent("robot") == nil)
+        ix.moveFolder("sim", into: "robot", before: "vla")
+        #expect(ix.folderChildren(of: "robot").map(\.id) == ["sim", "vla"])
+        ix.moveFolder("llm", into: nil, before: "robot")
+        #expect(ix.folderChildren(of: nil).map(\.id) == ["llm", "robot"])
+        ix.moveFolder("pi", into: nil)
+        #expect(ix.folderChildren(of: nil).map(\.id) == ["llm", "robot", "pi"])
+    }
+
+    @Test("删除文件夹：子文件夹移到上一级")
+    func remove() {
+        var ix = sample()
+        #expect(ix.removeFolder("vla") == "robot")
+        #expect(ix.folderChildren(of: "robot").map(\.id) == ["pi", "sim"])
+        #expect(ix.removeFolder("robot") == nil)
+        #expect(ix.folderChildren(of: nil).map(\.id) == ["pi", "sim", "llm"])
+    }
+
+    @Test("列表分组：每篇只出现一次，组内保持顺序，未归类放最后")
+    func grouping() {
+        let ix = sample()
+        let ps = [paper("1", ["llm", "pi"]), paper("2", []), paper("3", ["pi"]), paper("4", ["已删除的"]), paper("5", ["robot"])]
+        let g = PaperGrouping.folder.groups(ps, index: ix)
+        #expect(g.map(\.title) == ["机器人", "机器人 / VLA / π 系列", "未归类"])
+        #expect(g.map { $0.papers.map(\.id) } == [["5"], ["1", "3"], ["2", "4"]])
+        #expect(g.flatMap(\.papers).count == ps.count)
+        // 正在看“大模型”时，1 归到大模型
+        #expect(PaperGrouping.folder.groups([ps[0]], index: ix, scope: "llm").map(\.title) == ["大模型"])
+        let y = PaperGrouping.year.groups([paper("a", [], year: 2024), paper("b", []), paper("c", [], year: 2026)], index: ix)
+        #expect(y.map(\.title) == ["2026", "2024", "年份未知"])
+        let c = PaperGrouping.category.groups([paper("a", []), paper("b", [], category: "cs.CV"), paper("c", [], category: "cs.RO"), paper("d", [], category: "cs.RO")], index: ix)
+        #expect(c.map(\.title) == ["cs.RO", "cs.CV", "其他（网页、本地文件）"])
+    }
+
+    @Test("自动归类：校验 Codex 返回的方案，漏掉的和无效的保持原样")
+    func organizeParse() {
+        let ps = ["a", "b", "c", "d"].map { paper($0, []) }
+        let text = """
+        ```json
+        {"assignments":[{"index":0,"folder":[" 具身智能 ","VLA","太细"],"reason":"VLA 模型"},{"index":0,"folder":["重复"],"reason":""},
+        {"index":9,"folder":["越界"],"reason":""},{"index":1,"folder":["",""],"reason":"拿不准"},{"index":3,"folder":["大模型"],"reason":"x"}]}
+        ```
+        """
+        let r = Prompts.parseOrganize(text, papers: ps)
+        #expect(r?.map(\.paperId) == ["a", "b", "c", "d"])
+        #expect(r?.map(\.path) == [["具身智能", "VLA"], [], [], ["大模型"]])
+        #expect(Prompts.parseOrganize("抱歉，我做不到", papers: ps) == nil)
+    }
+
+    @Test("自动归类：沿用已有文件夹（不分大小写），只新建缺的，子文件夹沿用上级颜色")
+    func ensureFolder() {
+        var ix = sample()
+        let a = ix.ensureFolder(["机器人", "vla"])
+        #expect(a.id == "vla" && a.created.isEmpty)
+        let b = ix.ensureFolder(["机器人", "世界模型"], palette: ["#111111"])
+        #expect(b.created.count == 1 && ix.folderPath(b.id!) == "机器人 / 世界模型")
+        #expect(ix.collections.first { $0.id == b.id }?.colorHex == ix.collections.first { $0.id == "robot" }?.colorHex)
+        let c = ix.ensureFolder(["HOI", "零样本"], palette: ["#111111", "#222222", "#333333"])
+        #expect(c.created.count == 2 && ix.findFolder(["hoi", "零样本"]) == c.id)
+        #expect(ix.ensureFolder([]).id == nil)
+        // 名称里带斜杠也能正确区分层级
+        let d = ix.ensureFolder(["VLA / 世界动作模型"])
+        #expect(ix.folderParent(d.id!) == nil && ix.folderNames(d.id!) == ["VLA / 世界动作模型"])
+    }
+
+    @Test("归类提示词：带上已有文件夹、要求和论文；只用标题和摘要，不带笔记")
+    func organizePrompt() {
+        var p = paper("a", [], category: "cs.CV")
+        p.abstract = "We study HOI."
+        p.note = "我的私人备注"
+        let s = Prompts.organizeRequest(papers: [p], existing: [["机器人", "VLA / 世界动作模型"]], interests: ["HOI"], hint: " 按方法分 ")
+        #expect(s.contains(#"["机器人","VLA / 世界动作模型"]"#) && s.contains("优先满足：按方法分") && s.contains("[0] a（cs.CV）") && s.contains("We study HOI."))
+        #expect(!s.contains("我的私人备注"))
+    }
+}

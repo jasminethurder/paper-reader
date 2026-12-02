@@ -44,11 +44,15 @@ struct AddPaperView: View {
             HStack(spacing: 14) {
                 Toggle("自动翻译", isOn: $model.settings.autoTranslate)
                 Toggle("自动 AI 精读", isOn: $model.settings.autoSummarize)
-                Picker("分类", selection: $collection) {
-                    Text("不分类").tag(String?.none)
-                    ForEach(model.index.collections) { c in Text(c.name).tag(Optional(c.id)) }
+                Picker("文件夹", selection: $collection) {
+                    Text("未归类").tag(String?.none)
+                    ForEach(model.index.folderTree()) { r in Text(model.index.folderPath(r.id)).tag(Optional(r.id)) }
                 }
-                .frame(width: 180)
+                .frame(width: 190)
+                .onAppear {
+                    // 正在看某个文件夹时，默认加到这个文件夹
+                    if case .collection(let c) = model.sidebar { collection = c }
+                }
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 if tab == 0 {

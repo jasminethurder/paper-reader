@@ -73,7 +73,9 @@ The app reads `PATH` and `HTTPS_PROXY` from your login shell, so a codex install
 - Translation pipeline: expand `\input` → split into paragraphs → protect math / citations / labels with `[[Mn]]` placeholders → glossary → concurrent batch translation → validation and retries → compile; if compilation fails, the paragraphs causing errors are reverted to the original text and it compiles again
 - AI close reading (contributions, method, experiments, limitations, terminology, reading tips), streamed as it is written
 - Paper chat: models and reasoning effort come from Codex's model list, web search is available, and you can right-click in the PDF to "Ask Codex"
-- Library management: collections, tags, reading status, stars, ratings, search, arXiv search, BibTeX, local PDF import, clipboard detection
+- Folders: nestable; All Papers is split into sections by folder (or by year, reading status or arXiv category), and section headers collapse. Drag a paper onto a folder to move it, or hold ⌥ to add it there as well; moves and folder deletions can be undone, and deleting a folder never deletes papers
+- Auto-organize (自动归类): Codex suggests a folder for each unfiled (or selected) paper from its title and abstract, preferring existing folders. You can state how you want them split, then preview and edit the plan; nothing changes until you click 应用 (Apply), and it can be undone in one step
+- Library management: tags, reading status, stars, ratings, search, arXiv search, BibTeX, local PDF import, clipboard detection
 - List filters (year, reading status, translated or not, rating, starred); a search plus filters can be saved as a smart collection in the sidebar
 - Translation queue: limit how many papers translate at once (Settings → 翻译 / Translation); the rest wait in line. The task center can pause / resume and reorder tasks, and retry failed ones with one click
 - Annotations: highlight / underline / note (stored as JSON; the PDF is not modified), exportable to Markdown notes
@@ -105,6 +107,7 @@ swift build --product prtool
 .build/debug/prtool translate /tmp/p --effort low
 .build/debug/prtool align /tmp/p             # paragraph alignment for side-by-side mode (needs original.pdf and translated.pdf)
 .build/debug/prtool radar vla --days 14      # research radar: collect and rank by rules (vla / llm / agentic; --posts shows only posts and new models, --prompt prints the AI curation prompt)
+.build/debug/prtool organize <library dir>   # dry run of auto-organize: prints Codex's plan for unfiled papers, changes nothing (--prompt prints the prompt only)
 scripts/demo/make_demo.sh                    # re-record and re-edit the demo GIFs in this README (see scripts/demo/README.md, in Chinese)
 ```
 

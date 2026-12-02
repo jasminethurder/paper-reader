@@ -53,13 +53,14 @@ struct InfoView: View {
                                     .onTapGesture { model.update(paperId) { $0.rating = $0.rating == i ? 0 : i } }
                             }
                         }
-                        // 分类
-                        Text("分类").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        // 文件夹
+                        Text("文件夹").font(.system(size: 11.5)).foregroundStyle(.secondary)
                         FlowLayout(spacing: 6) {
-                            ForEach(model.index.collections) { c in
+                            ForEach(model.index.folderTree()) { row in
+                                let c = row.folder
                                 let on = p.collections.contains(c.id)
                                 Button { model.toggleCollection(c.id, for: [paperId]) } label: {
-                                    Label(c.name, systemImage: c.icon)
+                                    Label(model.index.folderPath(c.id), systemImage: c.icon)
                                         .font(.system(size: 11.5))
                                         .padding(.horizontal, 8).padding(.vertical, 4)
                                         .foregroundStyle(on ? .white : Color(hex: c.colorHex))

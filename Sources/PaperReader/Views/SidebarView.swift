@@ -4,12 +4,16 @@ import PaperCore
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
     @State private var editing: PaperCollection?
-    @State private var creating = false
+    /// 收起的文件夹（每行一个 ID）
+    @AppStorage("sidebar.collapsedFolders") private var collapsedRaw = ""
     @State private var renamingTag: String?
     @State private var renamingSmart: SmartCollection?
 
+    var collapsedFolders: Set<String> { Set(collapsedRaw.split(separator: "\n").map(String.init)) }
+
     var body: some View {
         @Bindable var model = model
+        let folders = model.index.folderTree(collapsed: collapsedFolders)
         // 一次遍历算出所有数量（以前每一行各遍历一遍全部论文）
         let counts = model.sidebarCounts()
         let tags = counts.tag.keys.sorted()
@@ -19,6 +23,33 @@ struct SidebarView: View {
                 row(.recent, "最近阅读", "clock", counts)
                 row(.starred, "收藏", "star", counts)
                 row(.translated, "已翻译", "character.book.closed.zh", counts)
+            }
+            Section {
+                ForEach(folders) { r in
+                    folderRow(r, count: counts[.collection(r.id)])
+                }
+                .onMove { from, to in reorder(folders, from: from, to: to) }
+                row(.unfiled, "未归类", "tray", counts)
+                    .dropDestination(for: String.self) { ids, _ in model.dropPapers(ids, on: nil) }
+                    .contextMenu {
+                        Button("自动归类…") { model.organize = OrganizeRequest(paperIds: model.unfiledIds) }.disabled(counts.unfiled == 0)
+                    }
+            } header: {
+                HStack {
+                    Text("文件夹")
+                    Spacer()
+                    Menu {
+                        Button("新建文件夹…") { model.folderDraft = FolderDraft() }
+                        Button("自动归类未归类的论文（\(counts.unfiled)）…") { model.organize = OrganizeRequest(paperIds: model.unfiledIds) }
+                            .disabled(counts.unfiled == 0)
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("新建文件夹、自动归类")
+                }
             }
             Section {
                 ForEach(model.radar.topics) { t in
@@ -49,20 +80,6 @@ struct SidebarView: View {
             Section("阅读状态") {
                 ForEach(ReadingStatus.allCases) { s in
                     row(.status(s), s.label, s.symbol, counts)
-                }
-            }
-            Section {
-                ForEach(model.index.collections.sorted { $0.order < $1.order }) { c in
-                    collectionRow(c, count: counts[.collection(c.id)])
-                }
-                .onMove { from, to in model.moveCollections(from: from, to: to) }
-            } header: {
-                HStack {
-                    Text("分类")
-                    Spacer()
-                    Button { creating = true } label: { Image(systemName: "plus") }
-                        .buttonStyle(.borderless)
-                        .help("新建分类")
                 }
             }
             if !model.index.smartCollections.isEmpty {
@@ -123,12 +140,7 @@ struct SidebarView: View {
             TopicEditor(topic: t, isNew: model.radar.editingIsNew) { model.radar.save($0) }
         }
         .sheet(item: $editing) { c in
-            CollectionEditor(collection: c) { model.updateCollection($0) }
-        }
-        .sheet(isPresented: $creating) {
-            CollectionEditor(collection: PaperCollection(name: "", icon: "folder", colorHex: Palette.collectionColors.randomElement()!)) { c in
-                model.addCollection(name: c.name, icon: c.icon, color: c.colorHex)
-            }
+            CollectionEditor(collection: c) { model.updateCollection($0) }.environment(model)
         }
         .sheet(item: Binding(get: { renamingTag.map { IdentifiedString(value: $0) } }, set: { renamingTag = $0?.value })) { t in
             RenameSheet(title: "重命名标签", initial: t.value) { model.renameTag(t.value, to: $0) }
@@ -153,25 +165,50 @@ struct SidebarView: View {
             .tag(item)
     }
 
-    func collectionRow(_ c: PaperCollection, count: Int) -> some View {
-        Label {
-            Text(c.name)
+    func folderRow(_ r: FolderRow, count: Int) -> some View {
+        let c = r.folder
+        let collapsed = collapsedFolders.contains(c.id)
+        return Label {
+            HStack(spacing: 4) {
+                Text(c.name).lineLimit(1)
+                if r.hasChildren {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            collapsedRaw = collapsedFolders.symmetricDifference([c.id]).sorted().joined(separator: "\n")
+                        }
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                            .rotationEffect(.degrees(collapsed ? 0 : 90))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16, height: 16)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(collapsed ? "展开子文件夹" : "收起子文件夹")
+                }
+            }
         } icon: {
             Image(systemName: c.icon).foregroundStyle(Color(hex: c.colorHex))
         }
+        .padding(.leading, CGFloat(r.depth) * 14)
         .badge(count)
         .tag(SidebarItem.collection(c.id))
         .contextMenu {
+            Button("新建子文件夹…") { model.folderDraft = FolderDraft(parentId: c.id) }
             Button("编辑…") { editing = c }
-            Button("删除分类", role: .destructive) { model.deleteCollection(c.id) }
+            Divider()
+            Button("删除文件夹", role: .destructive) { model.deleteCollection(c.id) }
         }
-        .dropDestination(for: String.self) { ids, _ in
-            for id in ids where model.paper(id)?.collections.contains(c.id) == false {
-                model.update(id) { $0.collections.append(c.id) }
-            }
-            model.toast("已加入「\(c.name)」")
-            return true
-        }
+        .dropDestination(for: String.self) { ids, _ in model.dropPapers(ids, on: c.id) }
+    }
+
+    /// 拖动排序：放到哪一行前面，就成为那一行的同级；放到最后则到顶层末尾
+    func reorder(_ rows: [FolderRow], from: IndexSet, to: Int) {
+        guard let i = from.first else { return }
+        let next = to < rows.count ? rows[to].id : nil
+        guard next != rows[i].id else { return }
+        model.moveFolder(rows[i].id, into: next.flatMap { model.index.folderParent($0) }, before: next)
     }
 }
 
@@ -356,15 +393,24 @@ struct JobsPopover: View {
     }
 }
 
+/// 新建 / 编辑文件夹
 struct CollectionEditor: View {
+    @Environment(AppModel.self) private var model
     @State var collection: PaperCollection
+    var isNew = false
     var onSave: (PaperCollection) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(collection.name.isEmpty ? "新建分类" : "编辑分类").font(.headline)
+            Text(isNew ? "新建文件夹" : "编辑文件夹").font(.headline)
             TextField("名称", text: $collection.name).textFieldStyle(.roundedBorder)
+            Picker("位置", selection: $collection.parentId) {
+                Text("顶层").tag(String?.none)
+                ForEach(model.index.folderTree().filter { isNew || model.index.canMoveFolder(collection.id, into: $0.id) }) { r in
+                    Text(model.index.folderPath(r.id)).tag(Optional(r.id))
+                }
+            }
             Text("图标").font(.subheadline).foregroundStyle(.secondary)
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(30)), count: 8), spacing: 8) {
                 ForEach(Palette.collectionIcons, id: \.self) { icon in
