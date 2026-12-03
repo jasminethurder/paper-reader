@@ -1,3 +1,4 @@
+import CoreImage
 import Foundation
 import PaperCore
 
@@ -10,6 +11,8 @@ struct AppSettings: Codable, Equatable {
     var autoSummarize: Bool = true
     var autoSummaryKind: String = "brief"   // brief / detailed / both
     var watchClipboard: Bool = true
+    /// 自动联网查询 arXiv 论文的会议 / 期刊和被引次数
+    var lookupVenues: Bool = true
 
     // Codex
     var codexPath: String = ""
@@ -49,13 +52,38 @@ struct AppSettings: Codable, Equatable {
     var translateOnSelect: Bool = false
     /// 对照模式：点击段落时高亮另一侧的对应段落
     var clickToLocate: Bool = true
+    /// 对照模式：鼠标停在某一段上时，两侧一起标出这一段
+    var hoverParagraph: Bool = true
+    /// 选中文字后在旁边显示工具条（高亮、翻译、提问…）
+    var selectionBar: Bool = true
+    /// PDF 的页面颜色
+    var pdfTheme: PDFTheme = .original
+    /// 打开论文时回到上次的阅读模式
+    var rememberMode: Bool = true
+
+    // 外观
+    var look: Look = .ink
+    var motion: MotionLevel = .full
+    /// 案头的画：auto = 随时辰变化
+    var landscape: LandscapeChoice = .auto
+    /// 书架上默认用自动生成的书衣，还是论文首页
+    var pageCovers: Bool = false
 
     static let key = "PaperReader.settings.v1"
 
     static func load() -> AppSettings {
+        #if DEMO
+        // 演示版每次从默认设置开始，文献库只用脚本指定的那一个，绝不碰平常的文献库
+        guard let library = ProcessInfo.processInfo.environment["PR_DEMO_LIBRARY"], library.contains("/build/demo/") else { fatalError("PR_DEMO_LIBRARY") }
+        var demo = AppSettings()
+        demo.libraryPath = library
+        demo.watchClipboard = false
+        return demo
+        #else
         guard let data = UserDefaults.standard.data(forKey: key),
               let s = try? JSONDecoder().decode(AppSettings.self, from: data) else { return AppSettings() }
         return s
+        #endif
     }
 
     func save() {
@@ -74,6 +102,7 @@ struct AppSettings: Codable, Equatable {
         autoSummarize = v(.autoSummarize, d.autoSummarize)
         autoSummaryKind = v(.autoSummaryKind, d.autoSummaryKind)
         watchClipboard = v(.watchClipboard, d.watchClipboard)
+        lookupVenues = v(.lookupVenues, d.lookupVenues)
         codexPath = v(.codexPath, d.codexPath)
         chatModel = v(.chatModel, d.chatModel)
         chatEffort = v(.chatEffort, d.chatEffort)
@@ -102,6 +131,15 @@ struct AppSettings: Codable, Equatable {
         showPDFNav = v(.showPDFNav, d.showPDFNav)
         translateOnSelect = v(.translateOnSelect, d.translateOnSelect)
         clickToLocate = v(.clickToLocate, d.clickToLocate)
+        hoverParagraph = v(.hoverParagraph, d.hoverParagraph)
+        selectionBar = v(.selectionBar, d.selectionBar)
+        rememberMode = v(.rememberMode, d.rememberMode)
+        look = v(.look, d.look)
+        motion = v(.motion, d.motion)
+        landscape = v(.landscape, d.landscape)
+        pageCovers = v(.pageCovers, d.pageCovers)
+        // 以前只有“夜间模式”开关：没有新字段时沿用它
+        pdfTheme = v(.pdfTheme, pdfDarkMode ? .dark : .original)
     }
 
     static let defaults = AppSettings()
@@ -115,6 +153,72 @@ struct AppSettings: Codable, Equatable {
         if !fontSans.isEmpty { f.sans = fontSans; f.sansBold = fontSans == "PingFang SC" ? "PingFang SC Semibold" : nil }
         if !fontItalic.isEmpty { f.italic = fontItalic }
         return f
+    }
+}
+
+/// 案头画哪一幅
+enum LandscapeChoice: String, Codable, CaseIterable, Identifiable {
+    case auto, dawn, day, dusk, night, none
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "随时辰变化"
+        case .none: return "不显示"
+        default: return InkHour(rawValue: rawValue)?.label ?? rawValue
+        }
+    }
+
+    /// 深色外观下总是夜景
+    func hour(dark: Bool, now: Date = Date()) -> InkHour? {
+        switch self {
+        case .none: return nil
+        case .auto: return dark ? .night : InkHour.at(now)
+        default: return InkHour(rawValue: rawValue)
+        }
+    }
+}
+
+/// PDF 页面颜色：只影响显示，不修改文件
+enum PDFTheme: String, Codable, CaseIterable, Identifiable {
+    case original, sepia, green, gray, dark
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .original: return "原色"
+        case .sepia: return "米黄"
+        case .green: return "豆沙绿"
+        case .gray: return "浅灰"
+        case .dark: return "夜间（反色）"
+        }
+    }
+    /// 把白纸变成这个颜色，黑字不变（相当于正片叠底）
+    var tint: (r: Double, g: Double, b: Double)? {
+        switch self {
+        case .sepia: return (0.976, 0.945, 0.860)
+        case .green: return (0.800, 0.910, 0.812)
+        case .gray: return (0.895, 0.895, 0.900)
+        case .original, .dark: return nil
+        }
+    }
+
+    /// 图层滤镜。Core Image 在线性空间里计算，直接乘系数、直接反色得到的颜色都偏浅，所以：
+    /// 底色用按色彩空间换算的白点滤镜；夜间先换到显示空间再反色，并转回色相（红的还是红的），最后压低对比度
+    var filters: [CIFilter] {
+        if self == .dark {
+            guard let toDisplay = CIFilter(name: "CILinearToSRGBToneCurve"), let invert = CIFilter(name: "CIColorInvert"), let hue = CIFilter(name: "CIHueAdjust"),
+                  let soften = CIFilter(name: "CIColorMatrix"), let toLinear = CIFilter(name: "CISRGBToneCurveToLinear") else { return [] }
+            hue.setValue(Float.pi, forKey: kCIInputAngleKey)
+            let s = 0.80, dark = 0.11
+            soften.setValue(CIVector(x: s, y: 0, z: 0, w: 0), forKey: "inputRVector")
+            soften.setValue(CIVector(x: 0, y: s, z: 0, w: 0), forKey: "inputGVector")
+            soften.setValue(CIVector(x: 0, y: 0, z: s, w: 0), forKey: "inputBVector")
+            soften.setValue(CIVector(x: dark, y: dark, z: dark, w: 0), forKey: "inputBiasVector")
+            return [toDisplay, invert, hue, soften, toLinear]
+        }
+        guard let c = tint, let space = CGColorSpace(name: CGColorSpace.sRGB), let color = CIColor(red: c.r, green: c.g, blue: c.b, colorSpace: space),
+              let white = CIFilter(name: "CIWhitePointAdjust") else { return [] }
+        white.setValue(color, forKey: kCIInputColorKey)
+        return [white]
     }
 }
 

@@ -91,12 +91,13 @@ public extension LibraryIndex {
 // MARK: - 列表分组
 
 public enum PaperGrouping: String, CaseIterable, Identifiable, Sendable {
-    case none, folder, year, status, category
+    case none, folder, venue, year, status, category
     public var id: String { rawValue }
     public var label: String {
         switch self {
         case .none: return "不分组"
         case .folder: return "文件夹"
+        case .venue: return "会议 / 期刊"
         case .year: return "年份"
         case .status: return "阅读状态"
         case .category: return "arXiv 分类"
@@ -133,6 +134,11 @@ public extension PaperGrouping {
             }
             if let rest = by[""] { out.append(PaperGroup(id: "unfiled", title: "未归类", icon: "tray", papers: rest)) }
             return out
+        case .venue:
+            // 论文多的在前，预印本放最后
+            return collect { $0.venue?.short ?? "" }
+                .sorted { ($0.key.isEmpty ? 1 : 0, -$0.value.count, $0.key) < ($1.key.isEmpty ? 1 : 0, -$1.value.count, $1.key) }
+                .map { PaperGroup(id: "venue:" + $0.key, title: $0.key.isEmpty ? "预印本 / 未知" : $0.key, icon: $0.key.isEmpty ? "doc" : "seal", papers: $0.value) }
         case .year:
             return collect { $0.year.map(String.init) ?? "" }.sorted { $0.key > $1.key }
                 .map { PaperGroup(id: "year:" + $0.key, title: $0.key.isEmpty ? "年份未知" : $0.key, icon: "calendar", papers: $0.value) }

@@ -24,6 +24,8 @@ public struct PaperFiles: Sendable {
     public var summaryBrief: URL { dir.appendingPathComponent("summary_brief.json") }
     public var notes: URL { dir.appendingPathComponent("notes.md") }
     public var chat: URL { dir.appendingPathComponent("chat.json") }
+    /// 当前对话以外的其他对话
+    public var chatArchive: URL { dir.appendingPathComponent("chats.json") }
     public var fulltext: URL { dir.appendingPathComponent("fulltext.txt") }
     public var bibtex: URL { dir.appendingPathComponent("citation.bib") }
     public var logsDir: URL { dir.appendingPathComponent("logs", isDirectory: true) }

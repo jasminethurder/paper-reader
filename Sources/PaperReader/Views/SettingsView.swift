@@ -8,6 +8,7 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             GeneralSettings().tabItem { Label("通用", systemImage: "gearshape") }
+            AppearanceSettings().tabItem { Label("外观", systemImage: "paintbrush.pointed") }
             CodexSettings().tabItem { Label("Codex", systemImage: "cpu") }
             TranslateSettings().tabItem { Label("翻译", systemImage: "character.bubble") }
             TypesetSettings().tabItem { Label("排版", systemImage: "textformat") }
@@ -54,14 +55,24 @@ struct GeneralSettings: View {
                 }
                 Toggle("检测剪贴板中的 arXiv 链接", isOn: $model.settings.watchClipboard)
             }
+            Section("会议与期刊") {
+                Toggle("自动查询 arXiv 论文的发表信息和被引次数", isOn: $model.settings.lookupVenues)
+                Text("先在本机从 arXiv 备注和论文首页识别；再把 arXiv 编号发给 OpenAlex，仍没有结果的较早论文把标题和第一作者发给 Crossref。本地导入的论文不会自动查询。OpenReview 只在点“重新查询”时使用。CCF 等级按第七版目录（2026）标注，正会长文以外的 Findings、Workshop、短文不标。")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
             Section("阅读") {
                 Picker("默认阅读模式", selection: $model.settings.defaultReadingMode) {
                     ForEach(ReadingMode.standard) { Text($0.label).tag($0) }
                 }
                 Toggle("对照模式同步滚动", isOn: $model.settings.syncScroll)
                 Toggle("对照模式点击段落时定位另一侧", isOn: $model.settings.clickToLocate)
+                Toggle("对照模式悬停时标出两侧对应段落", isOn: $model.settings.hoverParagraph)
+                Toggle("记住每篇论文上次的阅读模式", isOn: $model.settings.rememberMode)
+                Toggle("在 PDF 中选中文字后显示工具条", isOn: $model.settings.selectionBar)
                 Toggle("在 PDF 中选中文字后自动翻译", isOn: $model.settings.translateOnSelect)
-                Toggle("PDF 夜间模式（反色）", isOn: $model.settings.pdfDarkMode)
+                Picker("PDF 页面颜色", selection: Binding(get: { model.settings.pdfTheme }, set: { model.settings.pdfTheme = $0; model.settings.pdfDarkMode = $0 == .dark })) {
+                    ForEach(PDFTheme.allCases) { Text($0.label).tag($0) }
+                }
             }
         }
         .formStyle(.grouped)
@@ -77,6 +88,36 @@ struct GeneralSettings: View {
         if panel.runModal() == .OK, let u = panel.url {
             model.settings.libraryPath = u.path
         }
+    }
+}
+
+struct AppearanceSettings: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        Form {
+            Section("界面") {
+                Picker("风格", selection: $model.settings.look) { ForEach(Look.allCases) { Text($0.label).tag($0) } }
+                    .pickerStyle(.segmented)
+                Text("纸墨：暖白纸面、衬线标题、黛蓝和朱砂。系统原色：系统底色和无衬线标题。")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            Section("动效") {
+                Picker("强度", selection: $model.settings.motion) { ForEach(MotionLevel.allCases) { Text($0.label).tag($0) } }
+                    .pickerStyle(.segmented)
+                Text(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? "系统打开了“减弱动态效果”，最多使用“简洁”。" : "简洁：只保留很短的淡入淡出，没有环境动画。窗口看不见或切到别的应用时，环境动画会自动暂停。")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            Section("案头与书架") {
+                Picker("案头的远山", selection: $model.settings.landscape) { ForEach(LandscapeChoice.allCases) { Text($0.label).tag($0) } }
+                Picker("书架封面", selection: $model.settings.pageCovers) {
+                    Text("自动生成的书衣").tag(false)
+                    Text("论文首页").tag(true)
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 

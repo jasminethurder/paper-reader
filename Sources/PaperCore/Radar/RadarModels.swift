@@ -65,6 +65,8 @@ public struct RadarItem: Codable, Identifiable, Hashable, Sendable {
     public var foundAt: Date
     /// 加入文献库后对应的论文 ID
     public var paperId: String?
+    /// arXiv 备注里写明的会议或期刊
+    public var venue: Venue?
 
     public init(id: String, kind: Kind, title: String, url: String, source: String) {
         self.id = id
@@ -82,7 +84,7 @@ public struct RadarItem: Codable, Identifiable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, title, authors, summary, url, arxivId, date, source, upvotes, org, matched, score, aiScore, titleZh, tldr, reason, summaryZh, status, seen, foundAt, paperId
+        case id, kind, title, authors, summary, url, arxivId, date, source, upvotes, org, matched, score, aiScore, titleZh, tldr, reason, summaryZh, status, seen, foundAt, paperId, venue
     }
 
     public init(from decoder: Decoder) throws {
@@ -109,6 +111,7 @@ public struct RadarItem: Codable, Identifiable, Hashable, Sendable {
         seen = (try? c.decode(Bool.self, forKey: .seen)) ?? false
         foundAt = (try? c.decode(Date.self, forKey: .foundAt)) ?? Date()
         paperId = try? c.decode(String.self, forKey: .paperId)
+        venue = try? c.decode(Venue.self, forKey: .venue)
     }
 
     /// 用于加入文献库的链接：arXiv 论文用编号，其他用网址

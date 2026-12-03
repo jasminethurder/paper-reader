@@ -155,11 +155,17 @@ final class WebController: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         webView.unregisterDraggedTypes()
         super.init()
         ucc.add(WeakScriptHandler(self), name: "bridge")
+        // 网页内容跟着界面风格换颜色（common.css 里的 data-look）
+        ucc.addUserScript(WKUserScript(source: Self.lookScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        NotificationCenter.default.addObserver(self, selector: #selector(lookChanged), name: .lookChanged, object: nil)
         webView.navigationDelegate = self
         if transparent { webView.setValue(false, forKey: "drawsBackground") }
         webView.allowsMagnification = true
         webView.load(URLRequest(url: URL(string: "pr://app/\(page)")!))
     }
+
+    private static var lookScript: String { "document.documentElement.dataset.look = '\(Look.current.rawValue)'" }
+    @objc private func lookChanged() { call(Self.lookScript) }
 
     func call(_ js: String) {
         if ready { webView.evaluateJavaScript(js, completionHandler: nil) } else { queue.append(js) }

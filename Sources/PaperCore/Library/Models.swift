@@ -100,6 +100,8 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
     public var readingPosition: [String: Double]
     /// 双语视图的阅读位置："块 key|块内比例"
     public var bilingualAnchor: String?
+    /// 上次在这篇论文里选择的阅读模式（没有选过时按设置里的默认模式）
+    public var readerMode: String?
     /// 阅读进度（0...1，最近一次阅读的位置占全文的比例）
     public var readProgress: Double?
     public var sourceKind: SourceKind?
@@ -110,6 +112,10 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
     public var note: String?   // 列表中显示的简短备注
     /// 网页导入的论文：原网页地址
     public var sourceURL: String?
+    /// 发表信息：会议 / 期刊、被引次数
+    public var publication: Publication?
+    /// 书架上的封面：空 = 按编号自动生成，正数 = 换过几张，-1 = 用论文首页
+    public var coverVariant: Int?
 
     public init(id: String, origin: PaperOrigin, title: String) {
         self.id = id
@@ -133,6 +139,7 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
     public var arxiv: ArxivID? { arxivId.map { ArxivID(base: $0, version: arxivVersion) } }
     public var year: Int? { published.map { Calendar(identifier: .gregorian).component(.year, from: $0) } }
     public var hasSource: Bool { sourceKind == .tarball || sourceKind == .singleTex }
+    public var venue: Venue? { publication?.venue }
 
     public var authorsShort: String {
         switch authors.count {
@@ -149,7 +156,7 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, origin, arxivId, arxivVersion, title, titleZh, authors, abstract, abstractZh, categories, primaryCategory
         case published, updated, comment, journalRef, doi, addedAt, lastOpenedAt, collections, tags, starred, status, rating
-        case lastPage, readingPosition, bilingualAnchor, readProgress, sourceKind, translation, summaryStatus, summaryUpdatedAt, tldr, note, sourceURL
+        case lastPage, readingPosition, bilingualAnchor, readerMode, readProgress, sourceKind, translation, summaryStatus, summaryUpdatedAt, tldr, note, sourceURL, publication, coverVariant
     }
 
     // 宽松解码：缺失字段使用默认值，保证不同版本之间的兼容
@@ -161,7 +168,7 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
         arxivVersion = try? c.decode(Int.self, forKey: .arxivVersion)
         title = (try? c.decode(String.self, forKey: .title)) ?? ""
         titleZh = try? c.decode(String.self, forKey: .titleZh)
-        authors = (try? c.decode([String].self, forKey: .authors)) ?? []
+        authors = AuthorNames.clean((try? c.decode([String].self, forKey: .authors)) ?? [])
         abstract = (try? c.decode(String.self, forKey: .abstract)) ?? ""
         abstractZh = try? c.decode(String.self, forKey: .abstractZh)
         categories = (try? c.decode([String].self, forKey: .categories)) ?? []
@@ -181,6 +188,7 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
         lastPage = (try? c.decode([String: Int].self, forKey: .lastPage)) ?? [:]
         readingPosition = (try? c.decode([String: Double].self, forKey: .readingPosition)) ?? [:]
         bilingualAnchor = try? c.decode(String.self, forKey: .bilingualAnchor)
+        readerMode = try? c.decode(String.self, forKey: .readerMode)
         readProgress = try? c.decode(Double.self, forKey: .readProgress)
         sourceKind = try? c.decode(SourceKind.self, forKey: .sourceKind)
         translation = (try? c.decode(TranslationInfo.self, forKey: .translation)) ?? TranslationInfo()
@@ -189,9 +197,11 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
         tldr = try? c.decode(String.self, forKey: .tldr)
         note = try? c.decode(String.self, forKey: .note)
         sourceURL = try? c.decode(String.self, forKey: .sourceURL)
+        publication = try? c.decode(Publication.self, forKey: .publication)
+        coverVariant = try? c.decode(Int.self, forKey: .coverVariant)
     }
 
-    /// 用于搜索的小写文本
+    /// 用于搜索的文本（和 `PaperSearch.terms` 用同一种折叠方式）
     public var searchBlob: String {
         var parts: [String] = [title, abstract]
         parts.append(titleZh ?? "")
@@ -202,7 +212,14 @@ public struct Paper: Codable, Identifiable, Hashable, Sendable {
         parts.append(contentsOf: authors)
         parts.append(contentsOf: tags)
         parts.append(contentsOf: categories)
-        return parts.joined(separator: " ").lowercased()
+        // 搜“CVPR 2024”“oral”“CCF-A”都能找到
+        for v in [venue].compactMap({ $0 }) + (publication?.others ?? []) {
+            parts.append(v.fullLabel)
+            parts.append(v.name)
+            if let c = v.ccf { parts.append("CCF-\(c)") }
+        }
+        let blob = QuickMatch.fold(parts.joined(separator: " "))
+        return blob + (QuickMatch.latinizedGreek(QuickMatch.fold(title)).map { " " + $0 } ?? "")
     }
 }
 
@@ -259,6 +276,12 @@ public struct PaperFilter: Codable, Hashable, Sendable {
     /// 0 表示不限
     public var minRating: Int = 0
     public var starredOnly = false
+    /// 已正式发表 / 只有预印本
+    public var publicationState: Translated = .any
+    /// CCF 等级：A、B、C（空 = 不限）
+    public var ccf: Set<String> = []
+    /// 某个会议或期刊的简称
+    public var venue: String?
 
     public init() {}
 
@@ -278,6 +301,13 @@ public struct PaperFilter: Codable, Hashable, Sendable {
         }
         if minRating > 0 && p.rating < minRating { return false }
         if starredOnly && !p.starred { return false }
+        switch publicationState {
+        case .any: break
+        case .yes: if p.venue == nil { return false }
+        case .no: if p.venue != nil { return false }
+        }
+        if !ccf.isEmpty && !(p.venue?.ccf.map(ccf.contains) ?? false) { return false }
+        if let venue, p.venue?.short != venue { return false }
         return true
     }
 
@@ -295,10 +325,14 @@ public struct PaperFilter: Codable, Hashable, Sendable {
         if translated == .no { parts.append("未翻译") }
         if minRating > 0 { parts.append("\(minRating) 星以上") }
         if starredOnly { parts.append("收藏") }
+        if let venue { parts.append(venue) }
+        if !ccf.isEmpty { parts.append("CCF " + ccf.sorted().joined(separator: "/")) }
+        if publicationState == .yes { parts.append("已发表") }
+        if publicationState == .no { parts.append("预印本") }
         return parts
     }
 
-    enum CodingKeys: String, CodingKey { case yearFrom, yearTo, statuses, translated, minRating, starredOnly }
+    enum CodingKeys: String, CodingKey { case yearFrom, yearTo, statuses, translated, minRating, starredOnly, publicationState, ccf, venue }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         yearFrom = try? c.decode(Int.self, forKey: .yearFrom)
@@ -307,6 +341,9 @@ public struct PaperFilter: Codable, Hashable, Sendable {
         translated = (try? c.decode(Translated.self, forKey: .translated)) ?? .any
         minRating = (try? c.decode(Int.self, forKey: .minRating)) ?? 0
         starredOnly = (try? c.decode(Bool.self, forKey: .starredOnly)) ?? false
+        publicationState = (try? c.decode(Translated.self, forKey: .publicationState)) ?? .any
+        ccf = (try? c.decode(Set<String>.self, forKey: .ccf)) ?? []
+        venue = try? c.decode(String.self, forKey: .venue)
     }
 }
 
@@ -344,7 +381,7 @@ public struct SmartCollection: Codable, Identifiable, Hashable, Sendable {
 
 public enum PaperSearch {
     public static func terms(_ query: String) -> [String] {
-        query.trimmingCharacters(in: .whitespaces).lowercased().split(separator: " ").map(String.init)
+        QuickMatch.fold(query).split(whereSeparator: \.isWhitespace).map(String.init)
     }
     public static func matches(blob: String, query: String) -> Bool {
         terms(query).allSatisfy { blob.contains($0) }
@@ -473,6 +510,9 @@ public struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
     public var createdAt: Date
     public var quote: String?      // 用户引用的选中文本
     public var failed: Bool
+    /// 这一轮的用量（token），旧数据没有
+    public var inputTokens: Int?
+    public var outputTokens: Int?
 
     public init(id: String = UUID().uuidString, role: Role, text: String, model: String? = nil, effort: String? = nil, quote: String? = nil) {
         self.id = id
@@ -485,9 +525,11 @@ public struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
         self.failed = false
     }
 
-    enum CodingKeys: String, CodingKey { case id, role, text, model, effort, createdAt, quote, failed }
+    enum CodingKeys: String, CodingKey { case id, role, text, model, effort, createdAt, quote, failed, inputTokens, outputTokens }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        inputTokens = try? c.decode(Int.self, forKey: .inputTokens)
+        outputTokens = try? c.decode(Int.self, forKey: .outputTokens)
         id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
         role = (try? c.decode(Role.self, forKey: .role)) ?? .user
         text = (try? c.decode(String.self, forKey: .text)) ?? ""
@@ -501,6 +543,30 @@ public struct ChatMessage: Codable, Identifiable, Hashable, Sendable {
 
 public struct ChatHistory: Codable, Sendable {
     public var messages: [ChatMessage] = []
+    public init() {}
+}
+
+/// 一篇论文的其他对话（当前对话仍存在 chat.json，旧版本照常读写，互不影响）
+public struct ChatConversation: Codable, Identifiable, Hashable, Sendable {
+    public var id: String
+    public var messages: [ChatMessage]
+    public var updatedAt: Date
+
+    public init(id: String = UUID().uuidString, messages: [ChatMessage], updatedAt: Date = Date()) {
+        self.id = id
+        self.messages = messages
+        self.updatedAt = updatedAt
+    }
+
+    /// 用第一个问题当标题
+    public var title: String {
+        let t = messages.first { $0.role == .user }?.text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression) ?? ""
+        return t.isEmpty ? "空对话" : (t.count > 36 ? t.prefix(36) + "…" : t)
+    }
+}
+
+public struct ChatArchive: Codable, Sendable {
+    public var conversations: [ChatConversation] = []
     public init() {}
 }
 

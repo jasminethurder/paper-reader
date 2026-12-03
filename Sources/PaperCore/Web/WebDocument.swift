@@ -180,7 +180,7 @@ public struct WebDocument: Codable, Sendable {
         let key = (authors.first?.split(separator: " ").last.map(String.init) ?? siteName ?? "web")
             .lowercased().filter { $0.isLetter || $0.isNumber } + year
         var lines = ["@misc{\(key),", "  title = {{\(title)}},"]
-        if !authors.isEmpty { lines.append("  author = {\(authors.joined(separator: " and "))},") }
+        if !authors.isEmpty { lines.append("  author = {\(AuthorNames.bibtex(authors))},") }
         if !year.isEmpty { lines.append("  year = {\(year)},") }
         if let s = siteName { lines.append("  howpublished = {\(s)},") }
         lines.append("  url = {\(url)}")

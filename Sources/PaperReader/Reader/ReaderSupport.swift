@@ -19,6 +19,9 @@ struct ReaderActions {
     var goForward: () -> Void
     var goToPage: () -> Void
     var toggleNav: () -> Void
+    var openInspector: (InspectorTab) -> Void = { _ in }
+    /// 独立的论文窗口（没有侧边栏和标签）
+    var standalone = false
 }
 
 struct ReaderActionsKey: FocusedValueKey {
@@ -33,7 +36,10 @@ extension FocusedValues {
 }
 
 struct ReaderCommands: Commands {
+    let model: AppModel
     @FocusedValue(\.readerActions) private var reader
+
+    private var canCycle: Bool { reader?.standalone != true && model.canCloseTab }
 
     var body: some Commands {
         CommandMenu("阅读") {
@@ -60,6 +66,20 @@ struct ReaderCommands: Commands {
             Button(reader?.navVisible == true ? "隐藏目录与缩略图" : "显示目录与缩略图") { reader?.toggleNav() }
                 .keyboardShortcut("t", modifiers: [.command, .option])
                 .disabled(reader == nil)
+            Button("专注阅读") { model.focusReading.toggle() }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(reader == nil || reader?.standalone == true)
+            Divider()
+            Button("下一个标签") { model.cycleTab(1) }
+                .keyboardShortcut(.tab, modifiers: .control)
+                .disabled(!canCycle)
+            Button("上一个标签") { model.cycleTab(-1) }
+                .keyboardShortcut(.tab, modifiers: [.control, .shift])
+                .disabled(!canCycle)
+            // 按键由 AppModel.handleCloseKey 处理，这里只是让它在菜单里找得到
+            Button("关闭标签") { if let id = model.selectedPaper?.id { model.closeTab(id) } }
+                .keyboardShortcut("w", modifiers: .command)
+                .disabled(!canCycle)
             Divider()
             Text("空格 / ⇧空格 翻页，J / K 小步滚动")
         }
@@ -101,7 +121,7 @@ struct PDFNavPanel: View {
                 PDFOutlineList(controller: controller)
             }
         }
-        .background(.background)
+        .background(Palette.pane)
     }
 }
 

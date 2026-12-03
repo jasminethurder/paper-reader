@@ -9,6 +9,9 @@ enum SelectionAction {
     case explain
     case ask
     case note
+    case copy
+    /// 看这一段的译文 / 原文（不调用模型，直接取已有的翻译）
+    case peek
 }
 
 struct PDFScrollPosition {
@@ -49,8 +52,30 @@ final class PDFController {
     var viewRevision = 0
     /// 划词浮窗的定位：选中文字在 PDF 视图中的位置（左上角为原点）
     var assistAnchor: CGRect?
+    /// 划词工具条的定位：鼠标松开、选中了文字之后才有
+    var selectionAnchor: CGRect?
     /// 对照模式下按段落对齐的锚点数（0 表示按页码比例对齐）
     var alignedAnchors = 0
+    /// 段落地图已准备好（可以看某一段的译文 / 原文）
+    var canPeek = false
+    /// 每一段在这份 PDF 里的位置（后台生成）
+    @ObservationIgnored var paragraphs: ParagraphMap? { didSet { coordinator?.paragraphLines = [:] } }
+    /// 看某一段的译文 / 原文：参数是段落编号（nil 表示这个位置没有认出段落）和它在视图里的位置
+    @ObservationIgnored var onPeek: ((Int?, NSRect) -> Void)?
+    /// 对照模式：鼠标停在一段上时，两侧一起标出
+    @ObservationIgnored var hoverParagraph = true
+    /// 加了标注（标签栏据此把预览标签变成固定标签）
+    @ObservationIgnored var onAnnotated: (() -> Void)?
+    /// 引用链接的卡片：查文献库、打开、加入
+    @ObservationIgnored var citations: CitationActions?
+    /// 手动缩放过的比例，单独看和左右对照分开记（没有记录 = 适合宽度）
+    enum Layout: CaseIterable { case single, split }
+    @ObservationIgnored var scales: [Layout: CGFloat] = [:]
+    @ObservationIgnored var layout = Layout.single
+    @ObservationIgnored var savedScale: CGFloat? {
+        get { scales[layout] }
+        set { scales[layout] = newValue }
+    }
     @ObservationIgnored var onAction: ((SelectionAction, String, Int) -> Void)?
     /// 鼠标松开、完成一次选择时调用（用于“选中即翻译”）
     @ObservationIgnored var onSelectionFinished: ((String, Int) -> Void)?
@@ -69,9 +94,9 @@ final class PDFController {
     @ObservationIgnored var cachedDocument: (token: String, doc: PDFDocument)?
     /// 我们加到文档上的标注（复用文档时据此移除旧的，避免重复）
     @ObservationIgnored var cachedRendered: [String: [PDFAnnotation]] = [:]
-    @ObservationIgnored private var findObservers: [NSObjectProtocol] = []
-    @ObservationIgnored private var pendingMatches: [PDFSelection] = []
-    @ObservationIgnored private var flushScheduled = false
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    /// 查找用的每页文字，换了文档就清空
+    @ObservationIgnored var pageTexts: [Int: String] = [:]
 
     /// 视图还没准备好时（刚切换阅读模式、文档还在解析）先记下要跳到的位置，文档装好后再跳
     @ObservationIgnored var pendingJump: (page: Int, rect: CGRect?)?
@@ -147,9 +172,44 @@ final class PDFController {
         if rect != assistAnchor { assistAnchor = rect }
     }
 
-    func zoomIn() { view?.zoomIn(nil); view?.autoScales = false }
-    func zoomOut() { view?.zoomOut(nil); view?.autoScales = false }
-    func fitWidth() { view?.autoScales = true }
+    /// 划词工具条跟着选中的文字走
+    func updateSelectionAnchor() {
+        guard let v = view, let sel = v.currentSelection, sel.string?.isEmpty == false, let page = sel.pages.first else {
+            if selectionAnchor != nil { selectionAnchor = nil }
+            return
+        }
+        let r = v.convert(sel.bounds(for: page), from: page)
+        let top = v.isFlipped ? r.minY : v.bounds.height - r.maxY
+        let rect = CGRect(x: r.minX, y: top, width: r.width, height: r.height).integral
+        if rect != selectionAnchor { selectionAnchor = rect }
+    }
+
+    func clearSelection() {
+        view?.clearSelection()
+        if selectionAnchor != nil { selectionAnchor = nil }
+    }
+
+    func zoomIn() { view?.zoomIn(nil); rememberScale() }
+    func zoomOut() { view?.zoomOut(nil); rememberScale() }
+    func fitWidth() { view?.autoScales = true; savedScale = nil }
+    private func rememberScale() {
+        guard let v = view else { return }
+        v.autoScales = false
+        savedScale = v.scaleFactor
+    }
+
+    /// 在 PDF 里找到一句话（AI 回答的出处、全文查找的结果）：滚动过去并闪一下
+    func reveal(_ pieces: [ParagraphMap.Piece]) {
+        guard let first = pieces.first else { return }
+        if let v = view, v.window != nil, v.document != nil, !isLoading {
+            coordinator?.flash(pieces)
+        } else {
+            pendingReveal = pieces
+            pendingJump = (first.page, nil)
+        }
+    }
+    @ObservationIgnored var pendingReveal: [ParagraphMap.Piece]?
+    @ObservationIgnored var pendingSearch: String?
 
     func apply(_ action: SelectionAction) {
         guard let v = view, let sel = v.currentSelection, let text = sel.string, !text.isEmpty else { return }
@@ -157,6 +217,8 @@ final class PDFController {
         switch action {
         case .highlight(let hex): coordinator?.addAnnotation(kind: .highlight, colorHex: hex)
         case .underline(let hex): coordinator?.addAnnotation(kind: .underline, colorHex: hex)
+        case .copy: copyToPasteboard(Self.clean(text)); clearSelection()
+        case .peek: coordinator?.peekSelection()
         default: onAction?(action, Self.clean(text), page)
         }
     }
@@ -169,75 +231,90 @@ final class PDFController {
         return t.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    // MARK: 搜索（后台进行，结果逐步出现，长文档不会卡住界面）
+    // MARK: 搜索（逐页进行，结果逐步出现，长文档不会卡住界面）
 
+    /// 从正在看的位置往后找，找完再从头找到这里；跨行、断词、连写字母都能匹配（见 TextFind）
     func search(_ text: String) {
         searchText = text
-        guard let v = view, let doc = v.document else { return }
-        stopFind(doc)
+        // 视图还没准备好（刚切换模式、文档还在解析）：装好后再查
+        guard let v = view, let doc = v.document, !isLoading else { pendingSearch = text; return }
+        pendingSearch = nil
+        searchTask?.cancel()
+        searchTask = nil
         searchResults = []
         searchIndex = 0
-        v.highlightedSelections = nil
-        let q = text.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return }
+        searching = false
+        coordinator?.refreshHighlights()
+        guard let regex = TextFind.regex(text), doc.pageCount > 0 else { return }
         searching = true
-        let nc = NotificationCenter.default
-        findObservers = [
-            nc.addObserver(forName: .PDFDocumentDidFindMatch, object: doc, queue: .main) { [weak self] n in
-                guard let sel = n.userInfo?["PDFDocumentFoundSelection"] as? PDFSelection else { return }
-                MainActor.assumeIsolated { self?.enqueueMatch(sel) }
-            },
-            nc.addObserver(forName: .PDFDocumentDidEndFind, object: doc, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.flushMatches()
-                    self?.searching = false
+        let start = min(max(0, scrollPosition?.page ?? pageIndex), doc.pageCount - 1)
+        let offset = scrollPosition?.offset ?? 0
+        searchTask = Task { [weak self] in
+            var found: [SearchHit] = []
+            var shown: SearchHit?
+            var flushed = 0
+            var last = ProcessInfo.processInfo.systemUptime
+            for i in Array(start..<doc.pageCount) + Array(0..<start) {
+                guard let self, !Task.isCancelled, let page = doc.page(at: i) else { return }
+                for r in TextFind.ranges(regex, in: self.foldedText(i, page)) {
+                    guard let sel = page.selection(for: r) else { continue }
+                    sel.color = NSColor.systemYellow.withAlphaComponent(0.5)
+                    found.append(SearchHit(page: i, location: r.location, selection: sel))
                 }
-            },
-        ]
-        doc.beginFindString(q, withOptions: [.caseInsensitive, .diacriticInsensitive])
+                if shown == nil, !found.isEmpty {
+                    // 这一页已经翻过去的部分不算“下一处”，除非后面都没有
+                    let box = page.bounds(for: .cropBox)
+                    let top = box.maxY - offset * box.height
+                    shown = i == start ? found.first { $0.selection.bounds(for: page).minY < top } : found.first { $0.page == i }
+                    if let shown { self.publish(found, showing: shown); flushed = found.count }
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - last > 0.012 {
+                    if found.count > flushed + 40, let shown { self.publish(found, showing: shown, scroll: false); flushed = found.count }
+                    await Task.yield()
+                    last = ProcessInfo.processInfo.systemUptime
+                }
+                if found.count >= 3000 { break }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.searching = false
+            if let shown { self.publish(found, showing: shown, scroll: false) } else if let first = found.first { self.publish(found, showing: first) }
+        }
+    }
+
+    private struct SearchHit {
+        var page: Int
+        var location: Int
+        var selection: PDFSelection
+    }
+
+    /// 每页折叠后的文字（同一份文档再次查找时直接用）
+    private func foldedText(_ i: Int, _ page: PDFPage) -> String {
+        if let t = pageTexts[i] { return t }
+        let t = TextFind.fold(page.string ?? "")
+        pageTexts[i] = t
+        return t
+    }
+
+    /// 更新结果列表（按位置排序），保持当前显示的那一处
+    private func publish(_ hits: [SearchHit], showing: SearchHit, scroll: Bool = true) {
+        let current = searchResults.indices.contains(searchIndex) ? searchResults[searchIndex] : showing.selection
+        let sorted = hits.sorted { ($0.page, $0.location) < ($1.page, $1.location) }
+        searchResults = sorted.map(\.selection)
+        searchIndex = sorted.firstIndex { $0.selection === current } ?? sorted.firstIndex { $0.selection === showing.selection } ?? 0
+        coordinator?.refreshHighlights()
+        if scroll { showSearchResult() }
     }
 
     func clearSearch() {
-        if let doc = view?.document { stopFind(doc) }
+        pendingSearch = nil
+        searchTask?.cancel()
+        searchTask = nil
         searchText = ""
         searchResults = []
         searchIndex = 0
         searching = false
-        view?.highlightedSelections = nil
-    }
-
-    private func stopFind(_ doc: PDFDocument) {
-        if doc.isFinding { doc.cancelFindString() }
-        for o in findObservers { NotificationCenter.default.removeObserver(o) }
-        findObservers = []
-        pendingMatches = []
-    }
-
-    /// 匹配结果攒一小批再刷新高亮（逐条刷新在结果很多时会很慢）
-    private func enqueueMatch(_ sel: PDFSelection) {
-        sel.color = NSColor.systemYellow.withAlphaComponent(0.5)
-        pendingMatches.append(sel)
-        if searchResults.isEmpty && pendingMatches.count == 1 {
-            flushMatches()   // 第一个结果立即跳过去
-            return
-        }
-        guard !flushScheduled else { return }
-        flushScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            MainActor.assumeIsolated {
-                self?.flushScheduled = false
-                self?.flushMatches()
-            }
-        }
-    }
-
-    private func flushMatches() {
-        guard !pendingMatches.isEmpty else { return }
-        let wasEmpty = searchResults.isEmpty
-        searchResults.append(contentsOf: pendingMatches)
-        pendingMatches = []
-        view?.highlightedSelections = searchResults
-        if wasEmpty { showSearchResult() }
+        coordinator?.refreshHighlights()
     }
 
     func nextResult(_ delta: Int) {
@@ -283,6 +360,7 @@ final class ReaderPDFView: PDFView {
         linkPreview.close()
         downPoint = event.locationInWindow
         handledClick = false
+        if let c = coordinator?.controller, c.selectionAnchor != nil { c.selectionAnchor = nil }
         super.mouseDown(with: event)
         // PDFView 可能在 mouseDown 内部完成整个拖拽跟踪；若此时鼠标已松开，在这里处理单击
         if NSEvent.pressedMouseButtons & 1 == 0 { handleClick(event); coordinator?.selectionFinished() }
@@ -299,6 +377,11 @@ final class ReaderPDFView: PDFView {
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection([.command, .control, .option])
         guard mods.isEmpty, let chars = event.charactersIgnoringModifiers?.lowercased() else { return super.keyDown(with: event) }
+        // 刚选中文字（工具条还在）时，单键直接执行：1–5 高亮，U 下划线，T 翻译，E 解释，A 提问，N 笔记，V 看译文
+        if let c = coordinator?.controller, c.selectionAnchor != nil, currentSelection?.string?.isEmpty == false {
+            if event.keyCode == 53 { c.clearSelection(); return }
+            if let action = SelectionBar.action(for: chars, canPeek: c.canPeek) { c.apply(action); return }
+        }
         switch chars {
         case " ": scrollContent(pages: event.modifierFlags.contains(.shift) ? -1 : 1)
         case "j": scrollContent(points: 80)
@@ -333,11 +416,15 @@ final class ReaderPDFView: PDFView {
         if let page = page(for: pt, nearest: false) {
             let pp = convert(pt, to: page)
             if let ann = page.annotation(at: pp), let dest = Self.internalDestination(ann) {
-                linkPreview.hover(annotation: ann, destination: dest, rect: convert(ann.bounds, from: page), in: self) { [weak self] in
+                linkPreview.hover(annotation: ann, destination: dest, rect: convert(ann.bounds, from: page), in: self,
+                                  citations: coordinator?.controller.citations) { [weak self] in
                     self?.coordinator?.controller.go(to: dest)
                 }
                 return
             }
+            coordinator?.hover(page: page, point: pp)
+        } else {
+            coordinator?.hover(page: nil, point: .zero)
         }
         linkPreview.leftLink()
     }
@@ -345,6 +432,7 @@ final class ReaderPDFView: PDFView {
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
         linkPreview.leftLink()
+        coordinator?.hover(page: nil, point: .zero)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -383,6 +471,11 @@ final class ReaderPDFView: PDFView {
             }
             if Self.internalDestination(ann) != nil || ann.url != nil || ann.action != nil { return }
         }
+        // ⌥ 点击：就地看这一段的译文 / 原文
+        if event.modifierFlags.contains(.option) {
+            coord.peek(page: page, point: pp)
+            return
+        }
         coord.locateCounterpart(page: page, point: pp)
     }
 
@@ -402,6 +495,11 @@ final class ReaderPDFView: PDFView {
             menu.addItem(.separator())
             for item in base.items { base.removeItem(item); menu.addItem(item) }
             return menu
+        }
+        if let page = page(for: pt, nearest: false), coord.unit(page: page, point: convert(pt, to: page)) != nil {
+            let pp = convert(pt, to: page)
+            base.insertItem(ClosureMenuItem(title: coord.peekTitle, symbol: "text.bubble") { [weak coord] in coord?.peek(page: page, point: pp) }, at: 0)
+            base.insertItem(.separator(), at: 1)
         }
         return base
     }
@@ -446,7 +544,7 @@ final class LinkPreviewPresenter: NSObject, NSPopoverDelegate {
     private var pending: DispatchWorkItem?
     private var closing: DispatchWorkItem?
 
-    func hover(annotation: PDFAnnotation, destination: PDFDestination, rect: NSRect, in view: NSView, onClick: @escaping () -> Void) {
+    func hover(annotation: PDFAnnotation, destination: PDFDestination, rect: NSRect, in view: NSView, citations: CitationActions?, onClick: @escaping () -> Void) {
         let key = ObjectIdentifier(annotation)
         closing?.cancel()
         closing = nil
@@ -456,7 +554,7 @@ final class LinkPreviewPresenter: NSObject, NSPopoverDelegate {
         let work = DispatchWorkItem { [weak self, weak view] in
             guard let self, let view, view.window != nil else { return }
             self.pendingFor = nil
-            self.show(key: key, destination: destination, rect: rect, in: view, onClick: onClick)
+            self.show(key: key, annotation: annotation, destination: destination, rect: rect, in: view, citations: citations, onClick: onClick)
         }
         pending = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
@@ -489,14 +587,30 @@ final class LinkPreviewPresenter: NSObject, NSPopoverDelegate {
         shownFor = nil
     }
 
-    private func show(key: ObjectIdentifier, destination: PDFDestination, rect: NSRect, in view: NSView, onClick: @escaping () -> Void) {
-        guard let (image, size) = Self.render(destination) else { return }
-        popover?.close()
-        let content = PreviewImageView(image: image) { [weak self] in
-            self?.close()
-            onClick()
+    private func show(key: ObjectIdentifier, annotation: PDFAnnotation, destination: PDFDestination, rect: NSRect, in view: NSView,
+                      citations: CitationActions?, onClick: @escaping () -> Void) {
+        let content: NSView
+        let size: NSSize
+        if let citations, let entry = PDFReferences.entry(for: annotation, destination: destination) {
+            // 引用：直接显示被引的那条文献，可以打开或加入文献库
+            let card = CitationCardHost(entry: entry, actions: citations, onJump: { [weak self] in
+                self?.close()
+                onClick()
+            }, onClose: { [weak self] in self?.close() })
+            card.onExit = { [weak self] in self?.close() }
+            size = card.fittingSize
+            content = card
+        } else {
+            guard let (image, imageSize) = Self.render(destination) else { return }
+            let preview = PreviewImageView(image: image) { [weak self] in
+                self?.close()
+                onClick()
+            }
+            preview.onExit = { [weak self] in self?.close() }
+            size = imageSize
+            content = preview
         }
-        content.onExit = { [weak self] in self?.close() }
+        popover?.close()
         let vc = NSViewController()
         vc.view = content
         let pop = NSPopover()
@@ -591,11 +705,13 @@ struct PDFKitView: NSViewRepresentable {
     let annotationRevision: Int
     /// 打开时恢复到的位置（页码 + 页内比例）
     var initialPosition: PDFScrollPosition
-    var dark: Bool
+    var theme: PDFTheme
     var scrollPeer: PDFController?
     /// 对照模式中的另一侧（点击段落定位用，与是否同步滚动无关）
     var counterpart: PDFController?
     var supplementaryPDFs: [URL] = []
+    /// 这份是译文（否则是原文）
+    var translated = false
 
     func makeCoordinator() -> Coordinator { Coordinator(controller: controller, store: store) }
 
@@ -603,21 +719,23 @@ struct PDFKitView: NSViewRepresentable {
         let v = ReaderPDFView()
         v.unregisterDraggedTypes()
         v.coordinator = context.coordinator
-        v.autoScales = true
+        controller.layout = counterpart == nil ? .single : .split
+        v.autoScales = controller.savedScale == nil
         v.displayMode = .singlePageContinuous
         v.displayDirection = .vertical
         v.displaysPageBreaks = true
         v.pageBreakMargins = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
-        v.backgroundColor = NSColor.underPageBackgroundColor
+        v.backgroundColor = Palette.around
         v.interpolationQuality = .high
         context.coordinator.view = v
+        context.coordinator.isTranslated = translated
         controller.view = v
         controller.coordinator = context.coordinator
         context.coordinator.scrollPeer = scrollPeer
         context.coordinator.counterpart = counterpart
         context.coordinator.observe()
         context.coordinator.load(url: url, token: reloadToken, initialPosition: initialPosition, supplements: supplementaryPDFs)
-        context.coordinator.setDark(dark)
+        context.coordinator.setTheme(theme)
         // 通知缩略图侧栏重新绑定（推迟到本次界面更新之后）
         DispatchQueue.main.async { [controller] in controller.viewRevision += 1 }
         return v
@@ -631,7 +749,7 @@ struct PDFKitView: NSViewRepresentable {
             c.load(url: url, token: reloadToken, initialPosition: initialPosition, supplements: supplementaryPDFs)
         }
         if c.appliedRevision != annotationRevision { c.applyAnnotations() }
-        c.setDark(dark)
+        c.setTheme(theme)
     }
 
     static func dismantleNSView(_ v: ReaderPDFView, coordinator: Coordinator) {
@@ -656,7 +774,7 @@ struct PDFKitView: NSViewRepresentable {
         private var rendered: [String: [PDFAnnotation]] = [:]
         private var lookup: [ObjectIdentifier: String] = [:]
         private var observers: [NSObjectProtocol] = []
-        private var isDark = false
+        private var theme: PDFTheme = .original
         private var isLoading = false
         private var isApplyingScroll = false
         private var needsAlignment = false
@@ -706,6 +824,23 @@ struct PDFKitView: NSViewRepresentable {
             lastGeometry = nil
             for (id, anns) in rendered { for a in anns { lookup[ObjectIdentifier(a)] = id } }
             v.document = doc
+            if reused {
+                if !controller.searchResults.isEmpty { refreshHighlights() }
+            } else {
+                // 换了文档：段落位置、悬停和定位的高亮都属于旧文档；查找结果作废，装好后重新查一次
+                paragraphLines = [:]
+                hoverUnit = nil
+                hoverArea = nil
+                hoverSelections = []
+                flashSelections = []
+                controller.pageTexts = [:]
+                if !controller.searchText.isEmpty { controller.pendingSearch = controller.searchText }
+            }
+            if let z = controller.savedScale {
+                v.autoScales = false
+                v.scaleFactor = min(v.maxScaleFactor, max(v.minScaleFactor, z))
+            }
+            applyTheme()
             if let doc { controller.cachedDocument = (loadedToken, doc) } else { controller.cachedDocument = nil }
             if !reused || controller.outline.isEmpty { controller.outline = doc.map(PDFOutlineNode.build) ?? [] }
             updateHistory()
@@ -734,6 +869,13 @@ struct PDFKitView: NSViewRepresentable {
             isLoading = false
             controller.isLoading = false
             prepareViewport()
+            if let pieces = controller.pendingReveal {
+                controller.pendingReveal = nil
+                DispatchQueue.main.async { [weak self] in self?.flash(pieces) }
+            }
+            if let text = controller.pendingSearch, doc != nil {
+                DispatchQueue.main.async { [weak self] in self?.controller.search(text) }
+            }
         }
 
         func observe() {
@@ -744,7 +886,18 @@ struct PDFKitView: NSViewRepresentable {
                     guard let self, let v = self.view else { return }
                     let s = v.currentSelection?.string ?? ""
                     if s != self.controller.selectedText { self.controller.selectedText = s }
-                    if s.isEmpty { self.lastFinishedSelection = "" }
+                    if s.isEmpty {
+                        self.lastFinishedSelection = ""
+                        if self.controller.selectionAnchor != nil { self.controller.selectionAnchor = nil }
+                    }
+                }
+            })
+            // 触控板捏合缩放也要记住（只有用户手动缩放时 autoScales 才会变成 false）
+            observers.append(nc.addObserver(forName: .PDFViewScaleChanged, object: v, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let v = self.view, !v.autoScales, !self.isLoading, v.window != nil, v.document != nil,
+                          self.controller.coordinator === self else { return }
+                    self.controller.savedScale = v.scaleFactor
                 }
             })
             observers.append(nc.addObserver(forName: .PDFViewChangedHistory, object: v, queue: .main) { [weak self] _ in
@@ -769,7 +922,9 @@ struct PDFKitView: NSViewRepresentable {
         /// 鼠标松开时：若完成了一次新的选择，通知上层（“选中即翻译”）
         func selectionFinished() {
             guard let v = view, let sel = v.currentSelection,
-                  let raw = sel.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty, raw != lastFinishedSelection else { return }
+                  let raw = sel.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
+            controller.updateSelectionAnchor()
+            guard raw != lastFinishedSelection else { return }
             lastFinishedSelection = raw
             let page = sel.pages.first.flatMap { v.document?.index(for: $0) } ?? controller.pageIndex
             controller.onSelectionFinished?(PDFController.clean(raw), page)
@@ -779,6 +934,11 @@ struct PDFKitView: NSViewRepresentable {
 
         /// 对照模式下单击正文：在另一侧高亮对应段落的开头，并滚动到能看见的位置
         func locateCounterpart(page: PDFPage, point: CGPoint) {
+            if controller.clickToLocate, let peer = counterpart?.coordinator, let unit = unit(page: page, point: point),
+               let pieces = peer.controller.paragraphs?.pieces[unit], !pieces.isEmpty {
+                peer.flash(pieces)
+                return
+            }
             guard controller.clickToLocate, let alignment = controller.alignment, alignment.isUsable,
                   let doc = view?.document, let peer = counterpart?.coordinator, let peerView = peer.view,
                   let peerDoc = peerView.document else { return }
@@ -796,26 +956,133 @@ struct PDFKitView: NSViewRepresentable {
         }
 
         private var flashToken = 0
+        private var flashSelections: [PDFSelection] = []
+        private var hoverSelections: [PDFSelection] = []
+
+        /// PDFView 只有一组高亮：查找结果、点击定位、鼠标悬停的段落合在一起设置
+        func refreshHighlights() {
+            let list = controller.searchResults + hoverSelections + flashSelections
+            view?.highlightedSelections = list.isEmpty ? nil : list
+        }
 
         /// 临时高亮一段文字（不影响查找结果的高亮）
-        func flash(_ sel: PDFSelection, at position: PDFScrollPosition) {
-            guard let v = view, let clip = observedClip else { return }
+        func flash(_ sel: PDFSelection, at position: PDFScrollPosition) { flash([sel], at: position) }
+
+        private func flash(_ sels: [PDFSelection], at position: PDFScrollPosition) {
+            guard let v = view, let clip = observedClip, let first = sels.first else { return }
             let isVisible: Bool = {
-                guard let page = sel.pages.first else { return false }
-                let r = clip.convert(v.convert(sel.bounds(for: page), from: page), from: v)
-                return clip.bounds.insetBy(dx: 0, dy: 20).intersects(r)
+                guard let page = first.pages.first else { return false }
+                let r = clip.convert(v.convert(first.bounds(for: page), from: page), from: v)
+                // 整段很高时，只要开头看得见就不滚动
+                let head = clip.isFlipped ? CGRect(x: r.minX, y: r.minY, width: r.width, height: min(40, r.height))
+                    : CGRect(x: r.minX, y: r.maxY - min(40, r.height), width: r.width, height: min(40, r.height))
+                return clip.bounds.insetBy(dx: 0, dy: 20).intersects(head)
             }()
             if !isVisible { _ = scroll(to: position, in: clip, view: v) }
-            let previous = controller.searchResults
-            v.highlightedSelections = previous + [sel]
+            flashSelections = sels
+            refreshHighlights()
             flashToken += 1
             let token = flashToken
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self, self.flashToken == token, let v = self.view else { return }
-                    v.highlightedSelections = self.controller.searchResults.isEmpty ? nil : self.controller.searchResults
+                    guard let self, self.flashToken == token else { return }
+                    self.flashSelections = []
+                    self.refreshHighlights()
                 }
             }
+        }
+
+        private func selections(_ pieces: [ParagraphMap.Piece], color: NSColor) -> [PDFSelection] {
+            guard let doc = view?.document else { return [] }
+            return pieces.compactMap { p in
+                guard let page = doc.page(at: p.page), let sel = page.selection(for: NSRange(location: p.location, length: max(1, p.length))) else { return nil }
+                sel.color = color
+                return sel
+            }
+        }
+
+        /// 高亮一整段（或一句话），看不见时滚动过去
+        func flash(_ pieces: [ParagraphMap.Piece]) {
+            let sels = selections(pieces, color: NSColor.controlAccentColor.withAlphaComponent(0.32))
+            guard let first = sels.first, let page = first.pages.first, let doc = view?.document else { return }
+            let box = page.bounds(for: .cropBox)
+            guard box.height > 0 else { return }
+            let top = (box.maxY - first.bounds(for: page).maxY) / box.height
+            flash(sels, at: PDFScrollPosition(page: doc.index(for: page), offset: min(1, max(0, top - 0.08))))
+            controller.userMoved = true
+        }
+
+        // MARK: 段落：悬停联动、看译文
+
+        /// 页面上某一点属于哪一段
+        func unit(page: PDFPage, point: CGPoint) -> Int? {
+            guard let map = controller.paragraphs, let doc = view?.document else { return nil }
+            let i = doc.index(for: page)
+            guard i != NSNotFound else { return nil }
+            if let l = paragraphLines[i] { return l.unit(at: point) }
+            let l = map.lines(on: page, index: i)
+            paragraphLines[i] = l
+            return l.unit(at: point)
+        }
+
+        /// 看过的页面上各段落的位置；段落地图或文档换了就清空
+        fileprivate var paragraphLines: [Int: ParagraphLines] = [:]
+
+        private var hoverUnit: Int?
+        private var hoverArea: (page: PDFPage, rect: CGRect)?
+
+        /// 对照模式：鼠标所在的段落，两侧一起淡淡地标出来
+        func hover(page: PDFPage?, point: CGPoint) {
+            guard controller.hoverParagraph, let peer = counterpart?.coordinator, peer.controller.paragraphs != nil else {
+                if hoverUnit != nil { setHover(nil); counterpart?.coordinator?.setHover(nil) }
+                return
+            }
+            var found: Int?
+            if let page {
+                found = unit(page: page, point: point)
+                // 停在行距、词间空白处：还算这一段，避免闪烁
+                if found == nil, let area = hoverArea, area.page === page, area.rect.contains(point) { found = hoverUnit }
+            }
+            guard found != hoverUnit else { return }
+            setHover(found)
+            peer.setHover(found)
+        }
+
+        func setHover(_ unit: Int?) {
+            hoverUnit = unit
+            hoverArea = nil
+            hoverSelections = unit.flatMap { controller.paragraphs?.pieces[$0] }.map { selections($0, color: NSColor.controlAccentColor.withAlphaComponent(0.13)) } ?? []
+            if let first = hoverSelections.first, let page = first.pages.first { hoverArea = (page, first.bounds(for: page).insetBy(dx: -4, dy: -4)) }
+            refreshHighlights()
+        }
+
+        /// 这份 PDF 是原文还是译文（决定小窗里显示哪一种）
+        var isTranslated = false
+        var peekTitle: String { isTranslated ? "看这一段的原文" : "看这一段的译文" }
+
+        /// 在段落旁边弹出它的译文 / 原文
+        func peek(page: PDFPage, point: CGPoint) {
+            showPeek(unit(page: page, point: point), near: CGRect(x: point.x - 2, y: point.y - 8, width: 4, height: 16), on: page)
+        }
+
+        func peekSelection() {
+            guard let v = view, let sel = v.currentSelection, let page = sel.pages.first else { return }
+            // 从选区开头往后，第一个认得出的段落（开头可能是标题、公式）
+            var found: Int?
+            outer: for line in sel.selectionsByLine().prefix(12) where line.pages.first === page {
+                let b = line.bounds(for: page)
+                for dx in stride(from: CGFloat(2), through: max(2, b.width), by: max(4, b.width / 12)) {
+                    found = unit(page: page, point: CGPoint(x: b.minX + dx, y: b.midY))
+                    if found != nil { break outer }
+                }
+            }
+            showPeek(found, near: sel.bounds(for: page), on: page)
+        }
+
+        private func showPeek(_ unit: Int?, near rect: CGRect, on page: PDFPage) {
+            guard controller.canPeek, let v = view else { return }
+            if controller.selectionAnchor != nil { controller.selectionAnchor = nil }
+            controller.onPeek?(unit, v.convert(rect, from: page).intersection(v.bounds.insetBy(dx: 4, dy: 4)))
         }
 
         func stopObserving() {
@@ -900,6 +1167,7 @@ struct PDFKitView: NSViewRepresentable {
 
         private func recordViewport() {
             if controller.assistSelection != nil { controller.updateAssistAnchor() }
+            if controller.selectionAnchor != nil { controller.updateSelectionAnchor() }
             guard !isLoading, !isApplyingScroll, pendingPosition == nil, controller.coordinator === self,
                   let clip = observedClip, let v = view else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -1012,19 +1280,19 @@ struct PDFKitView: NSViewRepresentable {
             return true
         }
 
-        func setDark(_ dark: Bool) {
-            guard dark != isDark, let v = view else { return }
-            isDark = dark
-            guard let dv = v.documentView else { return }
+        func setTheme(_ t: PDFTheme) {
+            guard t != theme else { return }
+            theme = t
+            applyTheme()
+        }
+
+        /// 用图层滤镜改变页面颜色，只影响显示。换了文档要重新设置
+        private func applyTheme() {
+            guard let v = view, let dv = v.documentView else { return }
+            guard theme != .original || !dv.contentFilters.isEmpty else { return }
             dv.wantsLayer = true
-            if dark {
-                let invert = CIFilter(name: "CIColorInvert")!
-                let hue = CIFilter(name: "CIHueAdjust")!
-                hue.setValue(Float.pi, forKey: kCIInputAngleKey)
-                dv.layer?.filters = [invert, hue]
-            } else {
-                dv.layer?.filters = nil
-            }
+            dv.layerUsesCoreImageFilters = true
+            dv.contentFilters = theme.filters
         }
 
         // MARK: 标注
@@ -1071,11 +1339,13 @@ struct PDFKitView: NSViewRepresentable {
                 }
             }
             let clean = PDFController.clean(text)
-            for idx in order {
-                let rects = (byPage[idx] ?? []).map { AnnotationRect(x: $0.minX, y: $0.minY, w: $0.width, h: $0.height) }
-                store.add(PaperAnnotation(kind: kind, page: idx, rects: rects, colorHex: colorHex, text: order.count == 1 ? clean : clean))
-            }
-            v.clearSelection()
+            // 跨页的选区每页一条，撤销时一起撤销
+            store.add(order.map { idx in
+                PaperAnnotation(kind: kind, page: idx, rects: (byPage[idx] ?? []).map { AnnotationRect(x: $0.minX, y: $0.minY, w: $0.width, h: $0.height) },
+                                colorHex: colorHex, text: clean)
+            })
+            controller.onAnnotated?()
+            controller.clearSelection()
             applyAnnotations()
         }
 

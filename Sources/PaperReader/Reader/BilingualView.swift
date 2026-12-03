@@ -60,9 +60,11 @@ struct BilingualView: View {
             .controlSize(.small)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(.bar)
+            .background(Palette.bar)
             Divider()
+            // 网页还没排好时也是纸色，不闪一下灰底
             WebHost(controller: web.controller)
+                .background(Palette.desk)
         }
         .onAppear { setup(); load() }
         .onDisappear { savePosition() }

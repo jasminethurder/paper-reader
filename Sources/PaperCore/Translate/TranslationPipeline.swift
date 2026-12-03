@@ -112,6 +112,8 @@ public struct PipelineOutcome: Sendable {
     public var reverted: Int = 0
     public var compileErrors: [String] = []
     public var titleZh: String?
+    /// 译文标题的 LaTeX；名字画在图里时，要结合原标题才能还原（见 `LatexTitle.translated`）
+    public var titleTex: String?
     public var abstractZh: String?
     public var message: String?
 }
@@ -750,7 +752,8 @@ public final class TranslationPipeline: @unchecked Sendable {
         outcome.total = doc.units.count
         outcome.failed = doc.units.filter { $0.state == .failed }.count
         outcome.reverted = doc.units.filter { $0.state == .reverted }.count
-        outcome.titleZh = doc.units.first { $0.kind == .title && $0.state == .done }.map { LatexPlain.toPlain(doc.restore($0.translation ?? "")) }
+        outcome.titleTex = doc.translatedTitleTex
+        outcome.titleZh = outcome.titleTex.map(LatexTitle.plain)
         outcome.abstractZh = Self.extractAbstract(doc.render(translated: true).text)
         progress(PipelineProgress(stage: "完成", fraction: 1, done: doc.doneCount, total: doc.units.count, failed: outcome.failed))
         log("完成：共 \(outcome.total) 段，失败 \(outcome.failed)，回退 \(outcome.reverted)")

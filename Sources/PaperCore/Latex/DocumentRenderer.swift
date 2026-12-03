@@ -120,6 +120,11 @@ public extension SegmentedDocument {
         return tmp.render(translated: true).text
     }
 
+    /// 译好的标题（占位符已还原）
+    var translatedTitleTex: String? {
+        units.first { $0.kind == .title && $0.state == .done }.flatMap(\.translation).map(restore)
+    }
+
     /// 正文纯 LaTeX（去掉导言区），用于给 AI 作为上下文
     func bodyText(translated: Bool = false) -> String {
         let full = render(translated: translated).text

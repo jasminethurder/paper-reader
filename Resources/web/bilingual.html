@@ -73,7 +73,7 @@
   figure .imgs { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; align-items: flex-start; }
   figure .sub { display: flex; flex-direction: column; align-items: center; gap: 4px; }
   figure .sub img.fig { width: 100%; }
-  img.fig { max-width: 100%; height: auto; border-radius: 6px; background: white; cursor: zoom-in; transition: transform .15s ease, box-shadow .15s ease; }
+  img.fig { max-width: 100%; max-height: 80vh; width: auto; height: auto; object-fit: contain; border-radius: 6px; background: white; cursor: zoom-in; transition: transform .15s ease, box-shadow .15s ease; }
   img.fig:hover { box-shadow: 0 4px 18px rgba(0,0,0,0.15); }
   .figwrap { display: block; text-align: center; margin: 12px 0; }
   img.inline { vertical-align: middle; }
@@ -125,6 +125,13 @@
   #lightbox.on { display: flex; animation: fade .15s ease; }
   #lightbox img { max-width: 94vw; max-height: 92vh; background: white; border-radius: 8px; box-shadow: 0 10px 50px rgba(0,0,0,0.5); }
   @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+  /* 在 PDF 旁边弹出的单段对照小窗 */
+  .peek { background: transparent; }
+  .peek #doc { max-width: none; padding: 0; }
+  .peek .page { background: transparent; border-radius: 0; box-shadow: none; padding: 10px 16px 12px; }
+  .peek .colhead, .peek .tools { display: none !important; }
+  .peek .blk.u:hover { background: transparent; }
+  .peek h2, .peek h3, .peek h4 { margin: 0.2em 0 0.4em; font-size: 1.05em; }
 </style>
 <script src="vendor/katex/katex.min.js"></script>
 <script src="vendor/marked.min.js"></script>
@@ -143,7 +150,7 @@
   function blockKey(b, i) { return b.key || ("i" + i); }
 
   function setLayoutClass() {
-    document.body.className = "layout-" + options.layout + (payload && payload.plain ? " plain" : "");
+    document.body.className = "layout-" + options.layout + (payload && payload.plain ? " plain" : "") + (options.peek ? " peek" : "");
     document.documentElement.style.setProperty("--font-size", options.fontSize + "px");
   }
 
@@ -239,7 +246,7 @@
     head.className = "colhead";
     head.innerHTML = "<div>English</div><div>中文</div>";
     page.appendChild(head);
-    if (!p.plain) LatexHTML.computeHeadingNumbers(p.blocks);
+    if (!p.plain && !options.peek) LatexHTML.computeHeadingNumbers(p.blocks);
     const ropts = { macros: p.macros || {}, images: p.images || {}, labels: p.labels || {}, cites: p.cites || {} };
     let i = 0;
     function chunk() {
@@ -257,7 +264,10 @@
       page.appendChild(f);
       for (const el of added) applyHighlightsTo(el);
       if (i < p.blocks.length) requestAnimationFrame(chunk);
-      else { if (anchor) restoreAnchor(anchor); bridge({ action: "rendered" }); }
+      else {
+        if (anchor && !options.peek) restoreAnchor(anchor);
+        bridge({ action: "rendered", height: options.peek ? page.getBoundingClientRect().height : 0 });
+      }
     }
     chunk();
   };
@@ -266,6 +276,10 @@
     const anchor = captureAnchor();
     options = Object.assign(options, opts);
     setLayoutClass();
+    if (options.peek) {
+      bridge({ action: "rendered", height: document.getElementById("page").getBoundingClientRect().height });
+      return;
+    }
     requestAnimationFrame(() => restoreAnchor(anchor));
   };
 

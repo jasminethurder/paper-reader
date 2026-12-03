@@ -145,7 +145,7 @@ public enum LocalImporter {
             }
             return nil
         }
-        let title = argument(of: ["title", "icmltitle"]).map { LatexPlain.toPlain(stripThanks($0)) } ?? ""
+        let title = argument(of: ["title", "icmltitle"]).map { LatexTitle.plain(stripThanks($0)) } ?? ""
         var authors: [String] = []
         // ICML 等模板：\icmlauthor{姓名}{单位}
         let icml = try! NSRegularExpression(pattern: #"\\icmlauthor\{([^}]+)\}"#)

@@ -1,9 +1,10 @@
 import Foundation
 
-/// arXiv 接口暂时拒绝访问（请求太频繁时返回 403 / 429）
+/// 接口暂时拒绝访问（请求太频繁、要求人机验证等，返回 403 / 429）
 public struct ArxivBlocked: LocalizedError, Equatable {
     public var until: Date
-    public var errorDescription: String? { "arXiv 接口暂时拒绝访问，\(Self.clock(until)) 之后再试" }
+    public var site = "arXiv"
+    public var errorDescription: String? { "\(site) 接口暂时拒绝访问，\(Self.clock(until)) 之后再试" }
 
     static func clock(_ d: Date) -> String {
         let f = DateFormatter()
@@ -14,6 +15,7 @@ public struct ArxivBlocked: LocalizedError, Equatable {
 
 /// 所有 arXiv 接口请求都走这里。arXiv 要求同一时间只有一个连接、两次请求至少隔 3 秒；
 /// 被拒后停一段时间不再请求（记在磁盘上，重启后仍有效），避免越试越久。
+/// 查询出处用的 OpenAlex、Crossref、OpenReview 也各有一个闸门（见 VenueLookup）。
 public actor ArxivGate {
     public typealias Fetch = @Sendable (URL) async throws -> (Data, HTTPURLResponse)
 
@@ -25,14 +27,16 @@ public actor ArxivGate {
     private struct State: Codable { var blockedUntil: Date? }
 
     private let stateURL: URL?
+    private let site: String
     private let gap: TimeInterval
     private let cooldown: TimeInterval
     private let fetch: Fetch
     private var last = Date.distantPast
     private var tail: Task<Void, Never>?
 
-    init(stateURL: URL?, gap: TimeInterval = 3.2, cooldown: TimeInterval = 1800, fetch: @escaping Fetch) {
+    init(stateURL: URL?, site: String = "arXiv", gap: TimeInterval = 3.2, cooldown: TimeInterval = 1800, fetch: @escaping Fetch) {
         self.stateURL = stateURL
+        self.site = site
         self.gap = gap
         self.cooldown = cooldown
         self.fetch = fetch
@@ -62,7 +66,7 @@ public actor ArxivGate {
     }
 
     private func perform(_ url: URL) async throws -> Data {
-        if let until = blockedUntil { throw ArxivBlocked(until: until) }
+        if let until = blockedUntil { throw ArxivBlocked(until: until, site: site) }
         let wait = gap - Date().timeIntervalSince(last)
         if wait > 0 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
         defer { last = Date() }
@@ -74,7 +78,7 @@ public actor ArxivGate {
             let asked = resp.value(forHTTPHeaderField: "Retry-After").flatMap { Double($0.trimmingCharacters(in: .whitespaces)) } ?? 0
             let until = Date().addingTimeInterval(min(86400, max(cooldown, asked)))
             setBlocked(until)
-            throw ArxivBlocked(until: until)
+            throw ArxivBlocked(until: until, site: site)
         default:
             throw HTTPError.status(resp.statusCode, url)
         }

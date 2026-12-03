@@ -8,8 +8,13 @@ import PDFKit
 //   prtool build <论文目录> --fake            （假翻译 + 编译，用于测试排版）
 //   prtool translate <论文目录> [--model m] [--effort e] [--limit N] [--concurrency N]
 //   prtool align <论文目录>                    （对照模式的段落对齐，打印锚点）
+//   prtool find <文献库目录> <要找的话>           （⌘K 的全文查找，只读）
+//   prtool paragraphs <论文目录>               （段落地图：原文 / 译文 PDF 里每一段覆盖的文字）
+//   prtool refs <pdf>                         （引用链接 → 参考文献条目）
+//   prtool venue <arXiv 编号…> [--openreview]    （查出处：备注 / 期刊引用 + OpenAlex、Crossref，只用公开编号）
 //   prtool models
 //   prtool ask "问题" [--model m] [--effort e]
+//   prtool chat <论文目录> "问题" ["追问" …] [--model m] [--effort e]   （和 app 里的论文对话同样的提示词，检查引文能否定位）
 
 setvbuf(stdout, nil, _IONBF, 0)
 let args = Array(CommandLine.arguments.dropFirst())
@@ -228,6 +233,127 @@ case "align":
     let missing = Set(pairs.map(\.unit)).subtracting(al.anchors.map(\.unit)).sorted()
     if !missing.isEmpty { print("未找到：\(missing)") }
 
+case "paragraphs":
+    guard args.count >= 2 else { fail("用法：prtool paragraphs <dir>") }
+    let files = PaperFiles(dir: URL(fileURLWithPath: args[1]))
+    guard let seg = try? JSONDecoder().decode(SegmentedDocument.self, from: Data(contentsOf: files.segments)) else { fail("没有分段文件") }
+    for (name, url, translated) in [("原文", files.originalPDF, false), ("译文", files.translatedPDF, true)] {
+        guard let doc = PDFDocument(url: url) else { print("\(name)：没有 PDF"); continue }
+        let texts = PDFAligner.texts(from: seg, translated: translated)
+        let t0 = Date()
+        let index = PDFTextIndex(doc)
+        let t1 = Date()
+        let map = ParagraphMap.build(index, texts: texts)
+        let covered = map.pieces.values.flatMap { $0 }.reduce(0) { $0 + $1.length }
+        let total = (0..<doc.pageCount).reduce(0) { $0 + ((doc.page(at: $1)?.string ?? "") as NSString).length }
+        print(String(format: "%@：%d / %d 段，覆盖 %d%% 的文字，索引 %.2fs，定位 %.2fs", name, map.pieces.count, texts.count, covered * 100 / max(total, 1), t1.timeIntervalSince(t0), Date().timeIntervalSince(t1)))
+        // 鼠标停在段首、段尾时，能不能认出是哪一段
+        var hit = 0, tried = 0, slowest = 0.0
+        for i in 0..<doc.pageCount {
+            guard let page = doc.page(at: i) else { continue }
+            let t = Date()
+            let lines = map.lines(on: page, index: i)
+            slowest = max(slowest, Date().timeIntervalSince(t))
+            for (unit, list) in map.pieces {
+                for p in list where p.page == i {
+                    for k in [p.location, p.end - 1] {
+                        guard let b = page.selection(for: NSRange(location: k, length: 1))?.bounds(for: page), b.width > 0 else { continue }
+                        tried += 1
+                        if lines.unit(at: CGPoint(x: b.midX, y: b.midY)) == unit { hit += 1 }
+                    }
+                }
+            }
+        }
+        print(String(format: "      段首段尾命中 %d / %d，最慢的一页 %.1f ms", hit, tried, slowest * 1000))
+        if args.contains("--verbose") {
+            for t in texts {
+                guard let list = map.pieces[t.unit] else { print("  u\(t.unit) ✗ \(t.latex.prefix(60))"); continue }
+                let s = list.map { p in ((doc.page(at: p.page)?.string ?? "") as NSString).substring(with: NSRange(location: p.location, length: p.length)) }.joined(separator: " ‖ ").replacingOccurrences(of: "\n", with: " ")
+                print("  u\(t.unit) p\(list.map { String($0.page + 1) }.joined(separator: ",")) \(s.prefix(46)) … \(s.suffix(36))")
+            }
+        }
+    }
+
+case "refs":
+    guard args.count >= 2, let doc = PDFDocument(url: URL(fileURLWithPath: args[1])) else { fail("用法：prtool refs <pdf>") }
+    var seen: Set<String> = []
+    var named = 0, plain = 0, missed: [String] = []
+    for i in 0..<doc.pageCount {
+        for a in doc.page(at: i)?.annotations ?? [] {
+            guard let dest = (a.action as? PDFActionGoTo)?.destination ?? a.destination else { continue }
+            let name = PDFReferences.destinationName(a)
+            if name == nil { plain += 1 } else { named += 1 }
+            let key = name ?? "p\(dest.page.map { doc.index(for: $0) } ?? -1) \(Int(dest.point.x)),\(Int(dest.point.y))"
+            guard seen.insert(key).inserted else { continue }
+            if let e = PDFReferences.entry(for: a, destination: dest) {
+                print("\(key)\n   题：\(e.title ?? "—")  年：\(e.year.map(String.init) ?? "—")  arXiv：\(e.arxivId ?? "—")  DOI：\(e.doi ?? "—")")
+                if args.contains("--verbose") { print("   \(e.text)") }
+            } else if name?.hasPrefix("cite") == true {
+                missed.append(key)
+            }
+        }
+    }
+    print("有名称的链接 \(named)，没有名称的 \(plain)，cite 链接没取出条目的：\(missed)")
+
+case "find":
+    // prtool find <文献库目录> <要找的话>：⌘K 的全文查找（正文、译文、精读、笔记、标注），只读
+    guard args.count >= 3 else { fail("用法：prtool find <文献库目录> <要找的话>") }
+    let root = URL(fileURLWithPath: args[1])
+    let papersDir = FileManager.default.fileExists(atPath: root.appendingPathComponent("papers").path) ? root.appendingPathComponent("papers") : root
+    let dirs = (try? FileManager.default.contentsOfDirectory(at: papersDir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+    let began = Date()
+    var total = 0
+    for d in dirs.sorted(by: { $0.path < $1.path }) {
+        let hits = LibraryTextSearch.search(args[2], paperId: d.lastPathComponent, files: PaperFiles(dir: d))
+        total += hits.count
+        for h in hits { print("\(d.lastPathComponent)  [\(h.source.label)]  \(h.snippet)") }
+    }
+    print("\(total) 处，\(dirs.count) 篇，\(Int(Date().timeIntervalSince(began) * 1000)) ms")
+
+case "venue":
+    let ids = args.dropFirst().filter { !$0.hasPrefix("--") }
+    guard !ids.isEmpty else { fail("用法：prtool venue <arXiv 编号…>") }
+    let metas = try await ArxivClient.fetchMetadata(bases: ids)
+    var queries: [VenueLookup.Query] = []
+    for m in metas {
+        let local = VenueDetector.local(comment: m.comment, journalRef: m.journalRef, doi: m.doi, published: m.published, firstPage: nil)
+        print("\(m.id.base)  \(m.title.prefix(60))")
+        print("   备注：\(m.comment ?? "—")  ｜ 期刊引用：\(m.journalRef ?? "—")  ｜ DOI：\(m.doi ?? "—")")
+        print("   本地：\(local.map { "\($0.fullLabel)（\($0.source.label)）" }.joined(separator: "；"))")
+        queries.append(.init(id: m.id.base, arxivId: m.id.base, doi: m.doi, title: m.title, authors: m.authors))
+    }
+    let issues = await VenueLookup.run(queries, crossref: { _, _ in true }, openReview: args.contains("--openreview")) { q, f in
+        var p = Publication()
+        let m = metas.first { $0.id.base == q.id }
+        p.merge(VenueDetector.local(comment: m?.comment, journalRef: m?.journalRef, doi: m?.doi, published: m?.published, firstPage: nil))
+        p.merge(f.venues)
+        print("\(q.id) → \(p.venue.map { "\($0.fullLabel) [\($0.kind.rawValue)\($0.ccf.map { " CCF-" + $0 } ?? "")] \($0.volume ?? "") \($0.pages ?? "") \($0.doi ?? $0.url ?? "")（\($0.source.label)）" } ?? "没有找到")；其他：\(p.others.map(\.label))；被引 \(f.citations ?? -1)；\(f.answered ? "已查" : "没查成")")
+    }
+    for i in issues { print("注意：\(i)") }
+
+case "graph":
+    // prtool graph <文献库文件夹>：论文之间的引用、共同作者、内容相近（只读，不联网）
+    guard args.count >= 2 else { fail("用法：prtool graph <文献库文件夹>") }
+    let graphStore = LibraryStore(root: URL(fileURLWithPath: args[1]))
+    let graphPapers = graphStore.loadLibrary().papers.sorted { $0.id < $1.id }
+    let titles = TitleIndex(graphPapers)
+    var refs: [String: Set<String>] = [:]
+    let graphBegan = Date()
+    for p in graphPapers {
+        let t = Date()
+        let d = ReferenceText.digest(p.id, files: graphStore.files(for: p.id), cache: nil)
+        refs[p.id] = d.map { titles.matches($0, excluding: p.id) }
+        print("\(p.id)  \(d.map { "参考文献里有 \($0.arxivIds.count) 个 arXiv 编号" } ?? "没有参考文献")，\(Int(Date().timeIntervalSince(t) * 1000)) ms")
+    }
+    let graph = PaperGraph(graphPapers, references: refs)
+    for e in graph.edges.sorted(by: { $0.kind > $1.kind }) {
+        print("\(e.kind.label)  \(graphPapers[e.from].title.prefix(44))  →  \(graphPapers[e.to].title.prefix(44))  \(String(format: "%.2f", e.weight)) \(e.names.joined(separator: "、"))")
+    }
+    var layout = StarLayout(graph, clusters: graphPapers.map { _ in nil }, radii: graph.nodes.map { _ in 6 })
+    let layoutBegan = Date()
+    layout.settle()
+    print("\(graphPapers.count) 篇，\(graph.edges.count) 条联系；提取 \(Int(layoutBegan.timeIntervalSince(graphBegan) * 1000)) ms，布局 \(Int(Date().timeIntervalSince(layoutBegan) * 1000)) ms，范围 \(Int(layout.extent))")
+
 case "radar":
     // prtool radar [方向 ID 或名称] [--days N] [--top N] [--prompt] [--topics <topics.json>]
     // --topics：从方向配置文件读取（例如文献库的 radar/topics.json），默认用内置的三个方向
@@ -299,6 +425,30 @@ case "ask":
         if case .text(let t) = ev { print("\r\(t.suffix(80))", terminator: "") }
     }
     print("\n\n最终：\(r.text)\ntokens in=\(r.inputTokens) out=\(r.outputTokens)")
+
+case "chat":
+    // prtool chat <论文目录> "问题" ["追问" …]：提示词和 app 里的论文对话一样，逐条检查 <src> 引文能不能在原文 PDF 里找到。不保存对话
+    let questions = args.dropFirst(2).enumerated().filter { i, a in !a.hasPrefix("--") && !args[i + 1].hasPrefix("--") }.map(\.element)
+    guard args.count >= 3, !questions.isEmpty else { fail("用法：prtool chat <论文目录> \"问题\" [\"追问\" …] [--model m] [--effort e]") }
+    let files = PaperFiles(dir: URL(fileURLWithPath: args[1]))
+    guard let doc = PDFDocument(url: files.originalPDF) else { fail("没有 original.pdf") }
+    let index = PDFTextIndex(doc)
+    let opts = CodexThreadOptions(model: option("--model"), baseInstructions: Prompts.chatDeveloper(ctx(files), fullText: PaperText.fullText(files: files), history: []), lean: true, webSearch: false)
+    let thread = try await CodexService.shared.startThread(opts)
+    var total = 0, located = 0
+    for q in questions {
+        let t0 = Date()
+        let r = try await CodexService.shared.runTurn(threadId: thread, text: Prompts.chatUserMessage(q, quote: nil), model: option("--model"), effort: option("--effort") ?? "low")
+        print("\n## \(q)\n\n\(r.text)\n")
+        for s in SourceQuotes.extract(r.text) {
+            let page = index.locate(s)?.first.map { $0.page + 1 }
+            total += 1
+            located += page == nil ? 0 : 1
+            print("  \(page.map { "第 \($0) 页" } ?? "没有找到")  \(s)")
+        }
+        print(String(format: "  用时 %.0f 秒，输入 %d，输出 %d", Date().timeIntervalSince(t0), r.inputTokens, r.outputTokens))
+    }
+    print("\n引文 \(total) 处，在原文 PDF 里找到 \(located) 处")
 
 default:
     fail("未知命令 \(cmd)")

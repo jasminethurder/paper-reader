@@ -245,12 +245,14 @@ struct SidebarFooter: View {
                 Circle().fill(statusColor).frame(width: 7, height: 7)
                 Text(statusText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
+                #if !DEMO   // 演示动图里不显示自己账号的用量
                 if let rl = model.rateLimit {
                     Text("额度 \(Int(rl.usedPercent))%")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(rl.usedPercent > 85 ? .orange : .secondary)
                         .help(rl.resetsAt.map { "Codex 用量（本周期已用 \(Int(rl.usedPercent))%），\($0.relativeString)重置" } ?? "Codex 用量")
                 }
+                #endif
                 Button { openSettings() } label: { Image(systemName: "gearshape") }
                     .buttonStyle(.borderless)
                     .help("设置")

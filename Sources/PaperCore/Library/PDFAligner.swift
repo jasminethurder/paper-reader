@@ -145,20 +145,63 @@ public enum PDFAligner {
     public static func align(original: PDFDocument, translated: PDFDocument, pairs: [Pair]) -> PDFAlignment {
         let a = NormalizedText(original)
         let b = NormalizedText(translated)
+        // 两侧各自定位，再取两侧都找到的段落
+        let ra = locate(pairs.map { needle($0.source) }, in: a)
+        let rb = locate(pairs.map { needle($0.translation) }, in: b)
         var anchors: [PDFAlignment.Anchor] = []
-        var cursorA = 0, cursorB = 0
-        let windowA = max(30_000, a.length / 4)
-        let windowB = max(20_000, b.length / 4)
-        for pair in pairs {
-            guard let na = needle(pair.source), let nb = needle(pair.translation) else { continue }
-            guard let ra = a.find(na, from: cursorA, window: windowA),
-                  let rb = b.find(nb, from: cursorB, window: windowB),
-                  let sa = a.spot(ra, in: original), let sb = b.spot(rb, in: translated) else { continue }
+        for (i, pair) in pairs.enumerated() {
+            guard let x = ra[i], let y = rb[i], let sa = a.spot(x, in: original), let sb = b.spot(y, in: translated) else { continue }
             anchors.append(.init(unit: pair.unit, a: sa, b: sb))
-            cursorA = ra.location + ra.length
-            cursorB = rb.location + rb.length
         }
         return PDFAlignment(anchors: anchors, pageCountA: original.pageCount, pageCountB: translated.pageCount)
+    }
+
+    /// 按顺序给出每段开头的文字，返回各自在全文中的位置。
+    ///
+    /// 同一段文字可能出现多次（目录、图注、附录里的重复），逐个往后找容易一次跳错就全部错位，
+    /// 隔着很长的参考文献时也会找不到后面的附录。这里先找出全部候选位置，再取顺序一致的最长一条链。
+    static func locate(_ needles: [String?], in text: NormalizedText) -> [NSRange?] {
+        struct Candidate { var item: Int; var range: NSRange; var length = 1 }
+        var list: [Candidate] = []
+        for (i, n) in needles.enumerated() {
+            guard let n else { continue }
+            var from = 0
+            for _ in 0..<40 {
+                guard let r = text.find(n, from: from, window: text.length) else { break }
+                list.append(Candidate(item: i, range: r))
+                from = r.location + max(1, r.length)
+            }
+        }
+        var out = [NSRange?](repeating: nil, count: needles.count)
+        guard !list.isEmpty else { return out }
+        // list 按段落顺序排列。段落之间要求位置不重叠
+        for i in list.indices {
+            var best = 0
+            for j in 0..<i where list[j].length > best && list[j].item < list[i].item && NSMaxRange(list[j].range) <= list[i].range.location {
+                best = list[j].length
+            }
+            list[i].length = best + 1
+        }
+        // 从后往前取；一样长时选离后一段最近的（标题靠近它下面的正文，而不是目录）
+        let longest = list.map(\.length).max()!
+        var next: Candidate?
+        var k = longest
+        while k > 0 {
+            var pick: Candidate?
+            for c in list where c.length == k {
+                if let next, c.item >= next.item || NSMaxRange(c.range) > next.range.location { continue }
+                if let p = pick {
+                    if next == nil ? c.range.location < p.range.location : c.range.location > p.range.location { pick = c }
+                } else {
+                    pick = c
+                }
+            }
+            guard let pick else { break }
+            out[pick.item] = pick.range
+            next = pick
+            k -= 1
+        }
+        return out
     }
 
     // MARK: 文本处理

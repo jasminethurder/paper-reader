@@ -30,6 +30,17 @@
     font-family: inherit;
   }
   .meta button:hover { background: var(--accent-soft); color: var(--accent); }
+  .msg.user .meta { margin-top: 2px; }
+  .regen { display: none; }
+  .is-last .regen { display: inline; }
+  /* 出处：点一下跳到 PDF 里的那句话 */
+  .src {
+    border: none; font-family: inherit; font-size: 10.5px; line-height: 1.5; padding: 0 5px; margin: 0 1px 0 3px; border-radius: 5px;
+    background: var(--accent-soft); color: var(--accent); cursor: pointer; vertical-align: 1px; white-space: nowrap;
+  }
+  .src:hover { background: var(--accent); color: #fff; }
+  .src.missing { background: none; color: var(--fg-faint); box-shadow: inset 0 0 0 1px var(--border); cursor: help; }
+  .src-note { font-size: 11.5px; color: var(--fg-faint); margin-top: 6px; }
   .status { color: var(--fg-faint); font-size: 12px; display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; }
   .dots span { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); margin-right: 3px; animation: bounce 1.2s infinite ease-in-out; }
   .dots span:nth-child(2) { animation-delay: .15s; } .dots span:nth-child(3) { animation-delay: .3s; }
@@ -57,15 +68,20 @@
     if (m.role === "user") {
       if (m.quote) wrap.appendChild(el("div", "quote", escapeHtml(m.quote)));
       const b = el("div", "bubble-user"); b.textContent = m.text; wrap.appendChild(b);
+      const meta = el("div", "meta");
+      const copy = el("button", "", "复制"); copy.onclick = () => bridge({ action: "copy", id: m.id });
+      const edit = el("button", "", "修改"); edit.title = "修改后重新发送"; edit.onclick = () => bridge({ action: "edit", id: m.id });
+      meta.append(copy, edit);
+      wrap.appendChild(meta);
     } else {
       wrap.appendChild(el("div", "body md"));
       const meta = el("div", "meta");
-      const label = [m.model, m.effortLabel].filter(Boolean).join(" · ");
-      if (label) meta.appendChild(el("span", "", escapeHtml(label)));
+      meta.appendChild(el("span", "label"));
       const copy = el("button", "", "复制"); copy.onclick = () => bridge({ action: "copy", id: m.id });
       const note = el("button", "", "加入笔记"); note.onclick = () => bridge({ action: "note", id: m.id });
-      const del = el("button", "", "删除"); del.onclick = () => bridge({ action: "delete", id: m.id });
-      meta.append(copy, note, del);
+      const regen = el("button", "regen", "重新回答"); regen.title = "用当前选择的模型和思考强度重新回答"; regen.onclick = () => bridge({ action: "regenerate", id: m.id });
+      const del = el("button", "", "删除"); del.title = "删除这轮问答"; del.onclick = () => bridge({ action: "delete", id: m.id });
+      meta.append(copy, note, regen, del);
       wrap.appendChild(meta);
     }
     return wrap;
@@ -74,9 +90,47 @@
   function updateBody(wrap, m, streaming) {
     if (m.role !== "assistant") return;
     const body = wrap.querySelector(".body");
-    body.innerHTML = renderMarkdown(m.text || "");
+    const label = wrap.querySelector(".meta .label");
+    if (label) label.textContent = [m.model, m.effortLabel, m.usage].filter(Boolean).join(" · ");
+    // <src>原文</src> 先换成占位符，渲染完再换成小标签。还在输出时，没写完的标记先不显示；
+    // 已经输出完却没有配对的，只去掉标签，文字保留
+    const quotes = [];
+    let text = (m.text || "").replace(/\s*<src>((?:(?!<\/?src>)[\s\S])*)<\/src>/g, (x, q) => {
+      q = q.trim();
+      if (!q) return "";
+      quotes.push(q);
+      return "\uE000" + (quotes.length - 1) + "\uE001";
+    });
+    if (streaming) text = text.replace(/\s*<src>(?:(?!<src>)[\s\S])*$/, "").replace(/<\/?(?:s(?:r(?:c)?)?)?$/, "");
+    text = text.replace(/<\/?src>/g, "");
+    body.classList.remove("cursor");      // 刚开始回答、还没有内容时加在 body 上的
+    body.innerHTML = renderMarkdown(text).replace(/\uE000(\d+)\uE001/g, (x, i) => '<button class="src" data-i="' + i + '"></button>');
+    body.querySelectorAll(".src").forEach((b) => { b.quote = quotes[+b.dataset.i] || ""; });
+    paintSources(body, streaming);
     if (streaming) (body.lastElementChild || body).classList.add("cursor");
   }
+
+  // 小标签上写页码；在原文里找不到的标成“未找到”，并在末尾提醒
+  function paintSources(body, streaming) {
+    const sources = state.sources || {};
+    let missing = 0;
+    body.querySelectorAll(".src").forEach((b) => {
+      const page = sources[b.quote];
+      b.classList.toggle("missing", page === 0);
+      b.textContent = page > 0 ? "第 " + page + " 页" : page === 0 ? "未找到原句" : "原文";
+      b.title = (page === 0 ? "没有在原文 PDF 里找到这句话，可能被改写过，请自行核对：\n" : "点击在 PDF 中查看：\n") + b.quote;
+      if (page === 0) missing++;
+    });
+    const old = body.querySelector(".src-note");
+    if (old) old.remove();
+    if (missing && !streaming) body.appendChild(el("div", "src-note", missing + " 处引文没有在原文里找到，使用前请核对。"));
+  }
+  window.setSources = function (s) {
+    state.sources = s;
+    if (pendingState) pendingState.sources = s;
+    const bodies = document.querySelectorAll(".msg.assistant .body");
+    bodies.forEach((b, i) => paintSources(b, state.responding && i === bodies.length - 1));
+  };
 
   // 同一帧内的多次更新只渲染一次
   let pendingState = null;
@@ -118,7 +172,7 @@
       const streaming = s.responding && isLast && m.role === "assistant";
       // 只用长度和结尾做比较键，避免每次都拼接所有消息的全文
       const t = m.text || "";
-      const key = t.length + "|" + t.slice(-48) + "|" + streaming + "|" + m.failed;
+      const key = t.length + "|" + t.slice(-48) + "|" + streaming + "|" + m.failed + "|" + (m.usage || "");
       if (!wrap) {
         wrap = buildMessage(m);
         list.appendChild(wrap);
@@ -129,6 +183,7 @@
         wrap.classList.toggle("failed", !!m.failed);
         rendered.set(m.id, key);
       }
+      wrap.classList.toggle("is-last", isLast && !s.responding);
     });
     const st = document.getElementById("status");
     st.innerHTML = "";
@@ -152,6 +207,8 @@
   }
 
   document.addEventListener("click", (e) => {
+    const src = e.target.closest(".src");
+    if (src) { e.preventDefault(); bridge({ action: "source", quote: src.quote }); return; }
     const a = e.target.closest("a");
     if (a && a.href) { e.preventDefault(); bridge({ action: "open", url: a.href }); }
   });

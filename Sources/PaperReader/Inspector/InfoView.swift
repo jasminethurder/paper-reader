@@ -14,8 +14,8 @@ struct InfoView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     // 标题
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(p.displayTitle).font(.system(size: 15, weight: .semibold)).textSelection(.enabled)
-                        if let zh = p.titleZh { Text(zh).font(.system(size: 13)).foregroundStyle(.secondary).textSelection(.enabled) }
+                        Text(title: p.displayTitle).font(.title(16.5)).textSelection(.enabled)
+                        if let zh = p.titleZh { Text(title: zh).font(.title(13.5, .regular)).foregroundStyle(.secondary).textSelection(.enabled) }
                         Text(p.authors.joined(separator: ", ")).font(.system(size: 11.5)).foregroundStyle(.secondary).textSelection(.enabled)
                         HStack(spacing: 6) {
                             if let a = p.arxiv { Chip(text: "arXiv:\(a.versioned)", color: Palette.accent) }
@@ -25,9 +25,9 @@ struct InfoView: View {
                             if let d = p.published { Chip(text: d.shortString) }
                             ForEach(p.categories.prefix(4), id: \.self) { Chip(text: $0) }
                         }
-                        if let c = p.comment { Text(c).font(.system(size: 11)).foregroundStyle(.tertiary) }
-                        if let j = p.journalRef { Text(j).font(.system(size: 11)).foregroundStyle(.tertiary) }
                     }
+
+                    VenueSection(paper: p)
 
                     // 阅读状态、收藏、评分
                     VStack(alignment: .leading, spacing: 8) {
@@ -141,13 +141,20 @@ struct InfoView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         SectionHeader(title: "引用与文件")
                         HStack {
-                            Button { copyToPasteboard(model.bibtex(for: p)); model.toast("已复制 BibTeX") } label: { Label("复制 BibTeX", systemImage: "quote.opening") }
-                            if let a = p.arxiv {
-                                Button { NSWorkspace.shared.open(a.absURL) } label: { Label("arXiv 页面", systemImage: "safari") }
-                            }
-                            if let s = p.sourceURL, let u = URL(string: s) {
-                                Button { NSWorkspace.shared.open(u) } label: { Label("原网页", systemImage: "safari") }
-                                    .help(s)
+                            Menu { CopyCitationItems(ids: [paperId]) } label: { Label("复制引用", systemImage: "quote.opening") }
+                                .fixedSize()
+                                .help("GB/T 7714、APA 或 BibTeX")
+                            Button { copyToPasteboard(model.bibtex(for: p)); model.toast("已复制 BibTeX") } label: { Label("复制 BibTeX", systemImage: "curlybraces") }
+                        }
+                        if p.arxiv != nil || p.sourceURL != nil {
+                            HStack {
+                                if let a = p.arxiv {
+                                    Button { NSWorkspace.shared.open(a.absURL) } label: { Label("arXiv 页面", systemImage: "safari") }
+                                }
+                                if let s = p.sourceURL, let u = URL(string: s) {
+                                    Button { NSWorkspace.shared.open(u) } label: { Label("原网页", systemImage: "safari") }
+                                        .help(s)
+                                }
                             }
                         }
                         HStack {

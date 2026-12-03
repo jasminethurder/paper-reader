@@ -110,6 +110,7 @@ public enum RadarEngine {
                     it.summary = RadarSources.stripLatex(m.abstract)
                     it.arxivId = m.id.base
                     it.date = m.published
+                    it.venue = VenueDetector.stated(m)
                     put(Candidate(item: it))
                 }
             case .hf(let list):

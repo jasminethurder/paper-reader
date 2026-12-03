@@ -10,6 +10,8 @@ struct PaperReaderApp: App {
     var body: some Scene {
         Window("Paper Reader", id: "main") {
             ContentView()
+                // 换界面风格时重建，所有颜色和字体一起换
+                .id(model.settings.look)
                 .environment(model)
                 .frame(minWidth: 980, minHeight: 620)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -21,13 +23,15 @@ struct PaperReaderApp: App {
         .defaultSize(width: 1440, height: 900)
         .commands {
             AppCommands(model: model)
-            ReaderCommands()
+            ReaderCommands(model: model)
         }
 
         // 在新窗口中阅读（两篇对照着看）
         WindowGroup("论文", id: "paper", for: String.self) { $paperId in
             if let paperId {
                 PaperWindow(paperId: paperId)
+                    .id(paperId + model.settings.look.rawValue)
+                    .tint(Palette.tint)
                     .environment(model)
                     .frame(minWidth: 760, minHeight: 520)
                     // 重新打开 app 时可能只恢复了论文窗口，主窗口不出现；这里也把 model 交给 AppDelegate，退出时才能保存
@@ -40,12 +44,21 @@ struct PaperReaderApp: App {
         Settings {
             SettingsView()
                 .environment(model)
+                .tint(Palette.tint)
         }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
+    private var keyMonitor: Any?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 系统自带的“关闭 ⌘W”菜单项不能用 SwiftUI 替换（没有文档的 app 里 .saveItem 不生效），所以在按键到达菜单之前处理
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            MainActor.assumeIsolated { self?.model?.handleCloseKey(e) == true } ? nil : e
+        }
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
@@ -73,12 +86,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct AppCommands: Commands {
     let model: AppModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     /// 当前窗口正在阅读的论文（独立论文窗口里是那篇，主窗口里是列表选中的那篇）
     @FocusedValue(\.readerActions) private var reader
 
     var target: Paper? { reader.flatMap { model.paper($0.paperId) } ?? model.selectedPaper }
 
+    func quickOpen() {
+        QuickOpenPanel.toggle {
+            QuickOpenState(model: model, reader: reader,
+                           openPaperWindow: { openWindow(id: "paper", value: $0) },
+                           openMain: { openWindow(id: "main") },
+                           openSettings: { openSettings() })
+        }
+    }
+
     var body: some Commands {
+        CommandGroup(after: .textEditing) {
+            Button("快速查找…") { quickOpen() }
+                .keyboardShortcut("k", modifiers: .command)
+        }
+        CommandGroup(before: .sidebar) {
+            ForEach(Array(HomeTab.allCases.enumerated()), id: \.element) { i, t in
+                Button(t.label) {
+                    openWindow(id: "main")
+                    model.goHome(t)
+                }
+                .keyboardShortcut(KeyEquivalent(Character(String(i + 1))), modifiers: [.command, .option])
+            }
+            Divider()
+        }
+        CommandGroup(replacing: .help) {
+            Button("快捷键一览") { ShortcutsPanel.show() }
+                .keyboardShortcut("/", modifiers: .command)
+            Link("项目主页", destination: URL(string: "https://github.com/jasminethurder/paper-reader")!)
+        }
         CommandGroup(replacing: .newItem) {
             Button("添加论文…") {
                 model.addSheetPrefill = ""
@@ -110,6 +152,17 @@ struct AppCommands: Commands {
                 .keyboardShortcut("s", modifiers: [.command, .shift])
                 .disabled(target == nil)
             Divider()
+            Menu("复制引用") {
+                ForEach(CitationStyle.allCases) { s in
+                    if s == .gbt7714 {
+                        Button(s.label) { copyCitation(s) }.keyboardShortcut("c", modifiers: [.command, .shift])
+                    } else {
+                        Button(s.label) { copyCitation(s) }
+                    }
+                }
+                Button("BibTeX") { copyCitation(nil) }
+            }
+            .disabled(target == nil && model.selection.isEmpty)
             Button("收藏 / 取消收藏") { if let p = target { model.update(p.id) { $0.starred.toggle() } } }
                 .keyboardShortcut("d", modifiers: .command)
                 .disabled(target == nil)
@@ -117,6 +170,14 @@ struct AppCommands: Commands {
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(target == nil)
         }
+    }
+}
+
+extension AppCommands {
+    /// 主窗口里选中了多篇就一起复制
+    func copyCitation(_ style: CitationStyle?) {
+        let ids: Set<String> = reader?.standalone != true && model.selection.count > 1 ? model.selection : Set(target.map { [$0.id] } ?? [])
+        model.copyCitations(ids, style: style)
     }
 }
 
@@ -149,11 +210,17 @@ func importPDFPanel(_ model: AppModel) {
 struct PaperWindow: View {
     @Environment(AppModel.self) private var model
     let paperId: String
+    @State private var session: ReaderSession
+
+    init(paperId: String) {
+        self.paperId = paperId
+        _session = State(initialValue: ReaderSession(paperId: paperId))
+    }
 
     var body: some View {
         if model.paper(paperId) != nil {
-            PaperDetailView(paperId: paperId, columns: .constant(.detailOnly), standalone: true)
-                .overlay(alignment: .bottom) { ToastStack().padding(.bottom, 18) }
+            PaperDetailView(session: session, standalone: true)
+                .overlay(alignment: .bottom) { ToastStack().padding(.bottom, 46) }
         } else {
             ContentUnavailableView(model.libraryLoaded ? "这篇论文已不在文献库中" : "正在加载…", systemImage: "doc.questionmark")
         }

@@ -54,17 +54,19 @@ public enum ArxivClient {
         return first
     }
 
+    /// 一次取多篇的最新元数据（不带版本号，拿到的是最新版；备注里常有后来补上的“Accepted at …”）。最多 50 篇
+    public static func fetchMetadata(bases: [String]) async throws -> [ArxivMetadata] {
+        guard !bases.isEmpty else { return [] }
+        var comps = URLComponents(string: apiBase)!
+        comps.queryItems = [URLQueryItem(name: "id_list", value: bases.prefix(50).joined(separator: ",")), URLQueryItem(name: "max_results", value: String(min(50, bases.count)))]
+        return AtomFeedParser.parse(try await ArxivGate.shared.data(from: comps.url!))
+    }
+
     /// 搜索 arXiv（标题/作者/摘要等）
     public static func search(_ query: String, start: Int = 0, max: Int = 25, sortByDate: Bool = false) async throws -> [ArxivMetadata] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
-        var searchQuery: String
-        if q.contains(":") {
-            searchQuery = q   // 允许高级语法：ti:xxx AND au:yyy、cat:cs.CL
-        } else {
-            let words = q.split(whereSeparator: { $0.isWhitespace }).map { "all:\($0)" }
-            searchQuery = words.joined(separator: " AND ")
-        }
+        let searchQuery = Self.searchQuery(q)
         var comps = URLComponents(string: apiBase)!
         comps.queryItems = [
             URLQueryItem(name: "search_query", value: searchQuery),
@@ -79,6 +81,19 @@ public enum ArxivClient {
                   let list = try await ArxivFallback.search(searchQuery, max: max, sortByDate: sortByDate) else { throw blocked }
             return list
         }
+    }
+
+    /// 搜索框里的文字 → arXiv 查询。写了 ti:、au:、cat: 等前缀就原样使用；
+    /// 普通文字（包括带冒号的论文标题）按词搜索，去掉标点和虚词
+    public static func searchQuery(_ q: String) -> String {
+        if q.range(of: #"(^|[\s(])(ti|au|abs|co|jr|cat|rn|id|all):\S"#, options: .regularExpression) != nil { return q }
+        let stop: Set<String> = ["a", "an", "the", "of", "for", "and", "in", "on", "to", "with", "is", "are", "by", "from", "at", "as", "via"]
+        var words = q.split(whereSeparator: \.isWhitespace).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ",:;.?!()[]{}\"'“”‘’—–")) }.filter { !$0.isEmpty }
+        if words.count > 3 {
+            let kept = words.filter { !stop.contains($0.lowercased()) }
+            if kept.count >= 2 { words = kept }
+        }
+        return words.map { "all:\($0)" }.joined(separator: " AND ")
     }
 
     public static func pdfURL(_ id: ArxivID) -> URL { URL(string: "https://arxiv.org/pdf/\(id.versioned)")! }
@@ -199,7 +214,7 @@ public enum ArxivClient {
         let firstAuthorLast = authors.first?.split(separator: " ").last.map(String.init)?.lowercased() ?? "anon"
         let firstWord = title.split(separator: " ").first.map { $0.lowercased().filter { $0.isLetter } } ?? "paper"
         let key = "\(firstAuthorLast)\(year.map(String.init) ?? "")\(firstWord)"
-        var lines = ["@misc{\(key),", "  title = {\(title)},", "  author = {\(authors.joined(separator: " and "))},"]
+        var lines = ["@misc{\(key),", "  title = {\(title)},", "  author = {\(AuthorNames.bibtex(authors))},"]
         if let year { lines.append("  year = {\(year)},") }
         if let arxivId {
             lines.append("  eprint = {\(arxivId)},")
@@ -288,7 +303,7 @@ final class AtomFeedParser: NSObject, XMLParserDelegate {
                     id: id,
                     title: Self.clean(title),
                     abstract: Self.clean(f["summary"] ?? ""),
-                    authors: authors,
+                    authors: AuthorNames.clean(authors),
                     published: f["published"].flatMap { iso.date(from: $0) },
                     updated: f["updated"].flatMap { iso.date(from: $0) },
                     categories: categories,

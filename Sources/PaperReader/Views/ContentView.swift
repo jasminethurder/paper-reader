@@ -5,6 +5,7 @@ import PaperCore
 struct ContentView: View {
     @Environment(AppModel.self) private var model
     @State private var columns: NavigationSplitViewVisibility = .all
+    @State private var split = SplitColumns()
     @State private var dropTargeted = false
 
     var body: some View {
@@ -22,25 +23,45 @@ struct ContentView: View {
             }
             .navigationSplitViewColumnWidth(min: 130, ideal: 360, max: 620)
         } detail: {
-            Group {
+            // 用 ZStack 而不是 Group：加在 Group 上的 overlay 会跟着内容切换重建，翻书动效就会从头再放一遍
+            ZStack {
                 if case .topic(let tid) = model.sidebar {
                     TopicDetailView(topicId: tid)
                 } else if let p = model.selectedPaper {
-                    PaperDetailView(paperId: p.id, columns: $columns)
+                    PaperDetailView(session: model.readerSession(for: p.id))
                         .id(p.id)
                 } else if model.selection.count > 1 {
                     MultiSelectionView()
                 } else {
-                    WelcomeView()
+                    HomeView()
                 }
             }
+            // 正在翻开的书盖在阅读区上面，等正文加载好再散去
+            .overlay { if let o = model.opening { BookOpeningView(opening: o).id(o.id).allowsHitTesting(false) } }
             .splitGrip(.leading, width: 5)
         }
         .navigationSplitViewStyle(.balanced)
+        .onAppear { split.repair() }
+        .onChange(of: model.focusReading) { _, on in
+            if !split.setFocused(on) { withAnimation { columns = on ? .detailOnly : .all } }
+        }
+        // 专注时用系统的侧栏按钮叫出了侧边栏：退出专注，列表也一起回来
+        .onChange(of: columns) { _, c in if c == .all { model.focusReading = false } }
+        // 没有论文可看时（取消选择、切到领域追踪）退出专注，否则找不到列表
+        .onChange(of: model.selectedPaper == nil) { _, none in if none { model.focusReading = false } }
+        .onChange(of: model.selection) { old, new in
+            // 离开的论文：此时才把“待读”改成“在读”（避免在“待读”列表里一点就消失）
+            for id in old where !new.contains(id) { model.commitOpened(id) }
+            if new.count == 1, let id = new.first, model.paper(id) != nil {
+                model.markOpened(id)
+                model.showInTabs(id, from: old.count == 1 ? old.first : nil)
+            }
+        }
         .sheet(isPresented: $model.showAddSheet) {
             AddPaperView(prefill: model.addSheetPrefill)
                 .environment(model)
         }
+        .sheet(item: Binding(get: { model.venueEditing.flatMap { model.paper($0) } }, set: { if $0 == nil { model.venueEditing = nil } })) { VenueEditor(paper: $0).environment(model) }
         .sheet(item: $model.organize) { OrganizeView(request: $0).environment(model) }
         .sheet(item: $model.folderDraft) { d in
             CollectionEditor(collection: PaperCollection(name: "", icon: "folder", colorHex: Palette.collectionColors.randomElement()!, parentId: d.parentId), isNew: true) {
@@ -53,7 +74,8 @@ struct ContentView: View {
         }
         .overlay { if dropTargeted { DropOverlay().transition(.opacity) } }
         .animation(.easeOut(duration: 0.15), value: dropTargeted)
-        .overlay(alignment: .bottom) { ToastStack().padding(.bottom, 18) }
+        // 比阅读区左下角的页码、「返回」按钮高一点，不挡住它们
+        .overlay(alignment: .bottom) { ToastStack().padding(.bottom, 46) }
         .confirmationDialog(deleteTitle, isPresented: Binding(get: { model.pendingDelete != nil }, set: { if !$0 { model.pendingDelete = nil } }), titleVisibility: .visible) {
             Button("移到废纸篓", role: .destructive) {
                 if let ids = model.pendingDelete { model.deletePapers(ids) }
@@ -64,6 +86,94 @@ struct ContentView: View {
             Text("论文文件夹（PDF、译文、笔记、标注、对话）会移到废纸篓，可以撤销。")
         }
         .overlay(alignment: .top) { ClipboardBanner().padding(.top, 8) }
+        .tint(Palette.tint)
+    }
+}
+
+/// 专注阅读：收起侧边栏和列表，退出时按原来的宽度还原。
+///
+/// 三栏的 `NavigationSplitView` 在 macOS 27 上设成 `.detailOnly` 没有反应（两栏的可以），
+/// 所以直接收起底层 `NSSplitViewController` 的前两栏。
+@MainActor
+final class SplitColumns {
+    private var focused = false
+    /// 想要的状态。动画没播完时只记在这里，播完再做：收起和展开叠在一起会把栏宽弄乱，甚至丢掉列表
+    private var wanted = false
+    private var animating = false
+    private var sidebarWasHidden = false
+    /// 收起之前各分隔线的位置；本来就收起的那一栏为 nil
+    private var dividers: [CGFloat?] = []
+
+    private var controller: NSSplitViewController? {
+        func find(_ v: NSView) -> NSSplitViewController? {
+            if let c = (v as? NSSplitView)?.delegate as? NSSplitViewController, c.splitViewItems.count == 3 { return c }
+            for s in v.subviews { if let c = find(s) { return c } }
+            return nil
+        }
+        let window = NSApp.windows.first { $0.identifier?.rawValue == "main" }
+        return (window?.contentView?.superview ?? window?.contentView).flatMap(find)
+    }
+
+    /// 找不到分栏控制器时返回 false，由调用方改用 SwiftUI 的方式
+    func setFocused(_ on: Bool) -> Bool {
+        guard let c = controller else { return false }
+        wanted = on
+        step(c)
+        return true
+    }
+
+    private func step(_ c: NSSplitViewController) {
+        guard !animating, wanted != focused else { return }
+        animating = true
+        focused = wanted
+        let items = Array(c.splitViewItems.dropLast())
+        if focused {
+            sidebarWasHidden = items[0].isCollapsed
+            dividers = zip(items, c.splitView.arrangedSubviews).map { $0.isCollapsed ? nil : $1.frame.maxX }
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.22
+            // 必须用 animator()：直接赋值时系统会在展开时把窗口撑宽
+            if focused {
+                for i in items { i.animator().isCollapsed = true }
+            } else {
+                items[1].animator().isCollapsed = false
+                if !sidebarWasHidden { items[0].animator().isCollapsed = false }
+            }
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if !self.focused { self.restoreDividers(c) }
+                // SwiftUI 也要跟着调整一会儿，等它停下来再接受下一次
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    MainActor.assumeIsolated {
+                        self.fitToWindow(c)
+                        self.animating = false
+                        self.step(c)
+                    }
+                }
+            }
+        })
+    }
+
+    private func restoreDividers(_ c: NSSplitViewController) {
+        for (k, x) in dividers.enumerated().reversed() { if let x { c.splitView.setPosition(x, ofDividerAt: k) } }
+    }
+
+    /// 动画进行中 SwiftUI 要是正好重新排版，会把三栏量得比窗口还宽，并一直保持下去
+    private func fitToWindow(_ c: NSSplitViewController) {
+        guard let host = c.view.superview, let content = host.superview, host.frame.width > content.bounds.width + 1 else { return }
+        host.frame = NSRect(x: 0, y: host.frame.minY, width: content.bounds.width, height: host.frame.height)
+        host.layoutSubtreeIfNeeded()
+        if !focused { restoreDividers(c) }
+    }
+
+    /// 系统会记住各栏是否收起。上次在专注状态下退出的话，把列表叫回来
+    func repair() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, !self.focused, let list = self.controller?.splitViewItems[1], list.isCollapsed else { return }
+            list.animator().isCollapsed = false
+        }
     }
 }
 
@@ -90,8 +200,8 @@ struct ToastView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(toast.isError ? .orange : .green)
+            Image(systemName: toast.symbol ?? (toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
+                .foregroundStyle(toast.symbol != nil ? Palette.accent : toast.isError ? .orange : .green)
             Text(toast.message).font(.system(size: 12.5)).lineLimit(3)
             if toast.isError {
                 Button("详情") { showDetail = true }
@@ -190,7 +300,8 @@ extension ContentView {
 struct ClipboardBanner: View {
     @Environment(AppModel.self) private var model
     var body: some View {
-        if let s = model.clipboardSuggestion, let id = ArxivID.parse(s) {
+        // 启动时文献库还没读完就会检查剪贴板：等读完、确实没有这篇再提示
+        if let s = model.clipboardSuggestion, let id = ArxivID.parse(s), model.libraryLoaded, model.paper(LibraryStore.paperId(forArxiv: id)) == nil {
             HStack(spacing: 10) {
                 Image(systemName: "doc.on.clipboard").foregroundStyle(Palette.accent)
                 Text("检测到剪贴板中的 arXiv 论文 **\(id.versioned)**").font(.system(size: 12.5))
@@ -208,81 +319,6 @@ struct ClipboardBanner: View {
             .shadow(color: .black.opacity(0.1), radius: 10, y: 3)
             .transition(.move(edge: .top).combined(with: .opacity))
         }
-    }
-}
-
-// MARK: - 欢迎页
-
-struct WelcomeView: View {
-    @Environment(AppModel.self) private var model
-    @State private var input = ""
-
-    var body: some View {
-        VStack(spacing: 22) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .fill(LinearGradient(colors: [Color(hex: "#5B7CFA"), Color(hex: "#8E6CF0")], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 92, height: 92)
-                    .shadow(color: Color(hex: "#5B7CFA").opacity(0.35), radius: 18, y: 8)
-                Image(systemName: "character.book.closed.zh")
-                    .font(.system(size: 42, weight: .medium))
-                    .foregroundStyle(.white)
-            }
-            VStack(spacing: 6) {
-                Text("Paper Reader").font(.system(size: 26, weight: .bold, design: .rounded))
-                Text("粘贴 arXiv 链接，自动下载、翻译成中文 PDF，并用 Codex 精读").foregroundStyle(.secondary)
-            }
-            HStack(spacing: 8) {
-                Image(systemName: "link").foregroundStyle(.secondary)
-                TextField("arXiv 链接、论文网页或 PDF 链接", text: $input)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 14))
-                    .onSubmit(add)
-                Button("添加", action: add)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!AppModel.canAddLink(input))
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(maxWidth: 520)
-            .background(.background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.separator, lineWidth: 0.5))
-
-            HStack(spacing: 28) {
-                feature("arrow.down.doc", "自动下载", "PDF + LaTeX 源码")
-                feature("character.book.closed.zh", "中文 PDF", "翻译源码后重新编译")
-                feature("sparkles", "AI 精读", "创新点、方法、实验")
-                feature("bubble.left.and.text.bubble.right", "论文对话", "选模型与思考强度")
-            }
-            .padding(.top, 8)
-
-            StatusChecklist()
-                .frame(maxWidth: 520)
-        }
-        .padding(40)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.background)
-        #if DEMO
-        .onChange(of: DemoHooks.shared.importText) { _, t in if let t { input = t } }
-        .onChange(of: DemoHooks.shared.submitImport) { _, _ in add() }
-        #endif
-    }
-
-    private func add() {
-        guard AppModel.canAddLink(input) else { return }
-        model.addLink(input)
-        input = ""
-    }
-
-    private func feature(_ symbol: String, _ title: String, _ sub: String) -> some View {
-        VStack(spacing: 6) {
-            Image(systemName: symbol).font(.system(size: 20)).foregroundStyle(Palette.accent)
-                .frame(width: 44, height: 44)
-                .background(Palette.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            Text(title).font(.system(size: 12.5, weight: .semibold))
-            Text(sub).font(.system(size: 11)).foregroundStyle(.secondary)
-        }
-        .frame(width: 110)
     }
 }
 

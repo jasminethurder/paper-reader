@@ -17,7 +17,7 @@ enum SidebarItem: Hashable {
 }
 
 enum PaperSort: String, CaseIterable, Identifiable {
-    case added, published, title, opened
+    case added, published, title, opened, citations
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -25,6 +25,7 @@ enum PaperSort: String, CaseIterable, Identifiable {
         case .published: return "发表时间"
         case .title: return "标题"
         case .opened: return "最近阅读"
+        case .citations: return "被引次数"
         }
     }
 }
@@ -170,6 +171,8 @@ struct Toast: Identifiable, Equatable {
     let id = UUID()
     var message: String
     var isError: Bool = false
+    /// 既不是成功也不是出错的提醒用自己的图标
+    var symbol: String? = nil
     /// 完整的错误信息（“详情”里显示）
     var detail: String? = nil
     var actionLabel: String? = nil
@@ -219,6 +222,20 @@ final class AppModel {
     var grouping: PaperGrouping = UserDefaults.standard.string(forKey: "list.grouping").flatMap(PaperGrouping.init) ?? .folder {
         didSet { UserDefaults.standard.set(grouping.rawValue, forKey: "list.grouping") }
     }
+    /// 主窗口里打开的标签（重新打开 app 后还在）
+    var tabs = AppModel.loadTabs() {
+        didSet { if tabs != oldValue, let d = try? JSONEncoder().encode(tabs) { UserDefaults.standard.set(d, forKey: "reader.tabs") } }
+    }
+    @ObservationIgnored var readerSessions: [String: ReaderSession] = [:]
+    @ObservationIgnored var readerSessionOrder: [String] = []
+    /// 专注阅读：隐藏侧边栏与列表
+    var focusReading = false
+    /// 首页停在哪一页：案头、书架、星图
+    var homeTab = UserDefaults.standard.string(forKey: "home.tab").flatMap(HomeTab.init) ?? .desk {
+        didSet { UserDefaults.standard.set(homeTab.rawValue, forKey: "home.tab") }
+    }
+    /// 正从书架上翻开的书
+    var opening: BookOpening?
     /// 正在新建的文件夹
     var folderDraft: FolderDraft?
     /// 正在自动归类
@@ -269,10 +286,18 @@ final class AppModel {
     var clipboardSuggestion: String?
     @ObservationIgnored private var dismissedClipboard: Set<String> = []
 
+    /// 正在查询会议 / 期刊的论文
+    var venueBusy: Set<String> = []
+    /// 正在手动填写出处的论文
+    var venueEditing: String?
+    @ObservationIgnored var venueTask: Task<Void, Never>?
+
     /// 正在生成中的总结（流式）
     var liveSummary: [String: String] = [:]
     /// 领域追踪
     let radar = RadarModel()
+    /// 文献库内的引用关系
+    let links = LibraryLinks()
     /// 下载完成后要翻译的论文（领域追踪里点“加入并翻译”）
     @ObservationIgnored var translateAfterImport: Set<String> = []
     @ObservationIgnored private var chatSessions: [String: ChatSession] = [:]
@@ -283,6 +308,8 @@ final class AppModel {
     init() {
         let s = AppSettings.load()
         settings = s
+        Look.current = s.look
+        Motion.preferred = s.motion
         store = LibraryStore(root: s.libraryURL)
         ShellEnvironment.shared.setExtraPath(Self.parsePaths(s.extraPath))
         // 文献库写入失败（磁盘满、权限、iCloud 冲突等）以前会被静默忽略，现在提示用户
@@ -299,6 +326,10 @@ final class AppModel {
             await reloadLibrary()
             await bootstrap()
         }
+    }
+
+    static func loadTabs() -> ReaderTabs {
+        UserDefaults.standard.data(forKey: "reader.tabs").flatMap { try? JSONDecoder().decode(ReaderTabs.self, from: $0) } ?? ReaderTabs()
     }
 
     static func parsePaths(_ s: String) -> [String] {
@@ -371,6 +402,8 @@ final class AppModel {
             store = LibraryStore(root: settings.libraryURL)
             chatSessions = [:]
             annotationStores = [:]
+            readerSessions = [:]
+            readerSessionOrder = []
             selection = []
             Task { await reloadLibrary() }
         }
@@ -390,9 +423,29 @@ final class AppModel {
             }
         }
         if settings.maxConcurrentTranslations != old.maxConcurrentTranslations { pumpQueue() }
+        if Look.current != settings.look {
+            Look.current = settings.look
+            NotificationCenter.default.post(name: .lookChanged, object: nil)
+        }
+        Motion.preferred = settings.motion
+        if settings.lookupVenues, !old.lookupVenues { updateVenues() }
     }
 
     // MARK: 文献库
+
+    /// 以前的版本会把标题里的图片路径、尺寸、网址当成文字留在中文标题里，重新从译文取一次
+    private func repairTitles() {
+        let broken = papers.filter { $0.titleZh.map(LatexTitle.looksBroken) == true }.map { (id: $0.id, title: $0.title, segments: files($0.id).segments) }
+        guard !broken.isEmpty else { return }
+        let store = self.store
+        Task {
+            let fixed = await Task.detached(priority: .utility) {
+                broken.compactMap { b in LatexTitle.rebuild(from: b.segments, original: b.title).map { (b.id, $0) } }
+            }.value
+            guard store === self.store else { return }
+            for (id, t) in fixed where !LatexTitle.looksBroken(t) { update(id) { $0.titleZh = t } }
+        }
+    }
 
     func reloadLibrary() async {
         libraryLoaded = false
@@ -407,6 +460,14 @@ final class AppModel {
         radar.load(libraryRoot: store.root)
         libraryLoaded = true
         refreezeOpenedOrder()
+        let known = Set(papers.map(\.id))
+        // 一篇都没有时多半是文献库暂时读不到（外置硬盘没接上），标签先留着
+        if !known.isEmpty, !tabs.open.allSatisfy(known.contains) {
+            tabs = ReaderTabs(open: tabs.open.filter(known.contains), preview: tabs.preview.flatMap { known.contains($0) ? $0 : nil })
+        }
+        offerUnfinishedDownloads()
+        repairTitles()
+        updateVenues()
         if !result.recovered.isEmpty {
             toast("\(result.recovered.count) 篇论文的信息文件已损坏，已从备份恢复")
         }
@@ -530,6 +591,7 @@ final class AppModel {
         case .added: list.sort { $0.addedAt > $1.addedAt }
         case .published: list.sort { ($0.published ?? .distantPast) > ($1.published ?? .distantPast) }
         case .title: list.sort { $0.displayTitle.localizedCompare($1.displayTitle) == .orderedAscending }
+        case .citations: list.sort { ($0.publication?.citations ?? -1, $0.published ?? .distantPast) > ($1.publication?.citations ?? -1, $1.published ?? .distantPast) }
         case .opened:
             if let frozen = frozenOpenedOrder {
                 // 新加入的（不在冻结顺序里）排最前，其余保持进入列表时的顺序
@@ -568,6 +630,11 @@ final class AppModel {
     }
 
     /// 文献库中出现过的年份（筛选用）
+    /// 文献库里出现过的会议和期刊，篇数多的在前
+    var availableVenues: [(short: String, count: Int)] {
+        Dictionary(grouping: papers.compactMap { $0.venue?.short }, by: { $0 }).map { ($0.key, $0.value.count) }.sorted { ($1.1, $0.0) < ($0.1, $1.0) }
+    }
+
     var availableYears: [Int] { Array(Set(papers.compactMap(\.year))).sorted(by: >) }
 
     // MARK: 智能分类
@@ -602,9 +669,9 @@ final class AppModel {
         update(id) { $0.lastOpenedAt = Date() }
     }
 
-    /// 离开一篇论文时调用：把“待读”改为“在读”
+    /// 离开一篇论文时调用：把“待读”改为“在读”。原文还没下载好就谈不上读过，保持“待读”
     func commitOpened(_ id: String) {
-        guard pendingReadingPromotion.remove(id) != nil else { return }
+        guard pendingReadingPromotion.remove(id) != nil, hasOriginal(id) else { return }
         update(id) { p in if p.status == .unread { p.status = .reading } }
     }
 
@@ -762,6 +829,9 @@ final class AppModel {
             } catch { toast("删除失败：\(error.localizedDescription)", error: true) }
             chatSessions[id] = nil
             annotationStores = annotationStores.filter { !$0.key.hasPrefix(id + "/") }
+            readerSessions[id] = nil
+            readerSessionOrder.removeAll { $0 == id }
+            _ = tabs.close(id)
         }
         papers.removeAll { ids.contains($0.id) }
         translationQueue.removeAll { ids.contains($0.paperId) }
@@ -793,9 +863,9 @@ final class AppModel {
 
     // MARK: 提示
 
-    func toast(_ message: String, error: Bool = false, detail: String? = nil, actionLabel: String? = nil, action: (() -> Void)? = nil) {
+    func toast(_ message: String, error: Bool = false, symbol: String? = nil, detail: String? = nil, actionLabel: String? = nil, action: (() -> Void)? = nil) {
         let seconds: TimeInterval = actionLabel != nil ? 9 : (error ? 10 : 3)
-        let t = Toast(message: message, isError: error, detail: detail, actionLabel: actionLabel, action: action,
+        let t = Toast(message: message, isError: error, symbol: symbol, detail: detail, actionLabel: actionLabel, action: action,
                       deadline: Date().addingTimeInterval(seconds))
         withAnimation(.snappy) {
             toasts.append(t)
@@ -1017,8 +1087,12 @@ final class AppModel {
         }
         let pid = LibraryStore.paperId(forArxiv: aid)
         if paper(pid) != nil {
-            if reveal {
-                selection = [pid]
+            if reveal { selection = [pid] }
+            if needsDownload(pid) {
+                // 上次没下载完（退出、断网、取消）：接着下
+                toast("这篇论文已经在文献库中，原文没有下载完，正在继续下载")
+                download(pid)
+            } else if reveal {
                 toast("这篇论文已经在文献库中")
             }
             return pid
@@ -1038,6 +1112,34 @@ final class AppModel {
         }
         download(pid)
         return pid
+    }
+
+    /// arXiv 论文，但原文 PDF 不在本地、也没有正在下载
+    func needsDownload(_ pid: String) -> Bool {
+        guard let p = paper(pid), p.arxiv != nil, !isRunning(pid, .download) else { return false }
+        return !hasOriginal(pid)
+    }
+
+    func hasOriginal(_ pid: String) -> Bool { FileManager.default.fileExists(atPath: files(pid).originalPDF.path) }
+
+    /// 启动时：有论文上次没下载完就提示一下，由用户决定要不要继续（继续后会按设置自动翻译、总结）
+    private func offerUnfinishedDownloads() {
+        let ids = papers.filter { $0.origin == .arxiv }.map(\.id)
+        let store = self.store
+        Task {
+            let missing = await Task.detached(priority: .utility) {
+                // iCloud 里还没下载到本地的文件不算
+                ids.filter { id in
+                    let u = store.files(for: id).originalPDF
+                    let placeholder = u.deletingLastPathComponent().appendingPathComponent("." + u.lastPathComponent + ".icloud")
+                    return !FileManager.default.fileExists(atPath: u.path) && !FileManager.default.fileExists(atPath: placeholder.path)
+                }
+            }.value.filter { needsDownload($0) }
+            guard store === self.store, !missing.isEmpty else { return }
+            toast("\(missing.count) 篇论文上次没有下载完", symbol: "arrow.down.circle.fill", actionLabel: "继续下载") { [weak self] in
+                for id in missing { self?.download(id) }
+            }
+        }
     }
 
     func download(_ pid: String) {
@@ -1074,6 +1176,7 @@ final class AppModel {
             if let bib = try? await ArxivClient.fetchBibTeX(meta.id) {
                 try? TextFile.write(bib, to: files.bibtex)
             }
+            self.findVenue(pid)
             // 预先准备全文（供 AI 使用）
             _ = await Task.detached { PaperText.fullText(files: files) }.value
             let wanted = self.translateAfterImport.remove(pid) != nil
@@ -1252,6 +1355,7 @@ final class AppModel {
 
     /// 导入完成后按设置自动翻译 / 总结
     func autoProcess(_ pid: String) {
+        Task { await detectVenues([pid]) }
         let wanted = translateAfterImport.remove(pid) != nil
         if (settings.autoTranslate || wanted) && codexState.isReady { translate(pid) }
         if settings.autoSummarize && codexState.isReady {
@@ -1354,7 +1458,7 @@ final class AppModel {
                     q.translation.hasBilingual = true
                     q.translation.updatedAt = Date()
                     q.translation.error = outcome.message
-                    if let t = outcome.titleZh, !t.isEmpty { q.titleZh = t }
+                    if let t = outcome.titleTex.map({ LatexTitle.translated($0, original: q.title) }) ?? outcome.titleZh, !t.isEmpty { q.titleZh = t }
                     if let a = outcome.abstractZh, !a.isEmpty { q.abstractZh = a }
                 }
                 NotificationCenter.default.post(name: .paperFilesChanged, object: pid)
@@ -1542,15 +1646,32 @@ final class AppModel {
         let key = "\(pid)/\(doc)"
         if let s = annotationStores[key] { return s }
         let s = AnnotationStore(url: files(pid).annotations(for: doc))
+        s.onUndo = { [weak self] message in
+            // 撤销的标注属于另一篇论文时说一声，否则看不出发生了什么
+            guard let self, self.selectedPaper?.id != pid, let p = self.paper(pid) else { return }
+            self.toast("\(message)（\(p.displayTitle.prefix(30))）", actionLabel: "查看") { [weak self] in self?.activateTab(pid) }
+        }
         annotationStores[key] = s
         return s
     }
 
     // MARK: 导出
 
-    func bibtex(for p: Paper) -> String {
+    /// 有正式出处时给会议 / 期刊版；preprint = true 时给 arXiv 上的那份
+    func bibtex(for p: Paper, preprint: Bool = false) -> String {
+        if !preprint, let v = p.venue { return Citation.bibtex(p, venue: v) }
         if let s = TextFile.read(files(p.id).bibtex), !s.isEmpty { return s }
         return ArxivClient.localBibTeX(title: p.title, authors: p.authors, year: p.year, arxivId: p.arxivId, primaryCategory: p.primaryCategory)
+    }
+
+    /// 复制引用。多篇时按列表里的顺序；style 为 nil 时复制 BibTeX
+    func copyCitations(_ ids: Set<String>, style: CitationStyle?, preprint: Bool = false) {
+        var list = visiblePapers.filter { ids.contains($0.id) }
+        list += papers.filter { p in ids.contains(p.id) && !list.contains { $0.id == p.id } }
+        guard !list.isEmpty else { return }
+        copyToPasteboard(style.map { Citation.list(list, style: $0, preprint: preprint) } ?? list.map { bibtex(for: $0, preprint: preprint) }.joined(separator: "\n\n"))
+        let name = (style?.label ?? "BibTeX") + (preprint ? "，arXiv 版" : "")
+        toast(list.count == 1 ? "已复制引用（\(name)）" : "已复制 \(list.count) 篇的引用（\(name)）")
     }
 
     func revealInFinder(_ pid: String) {
@@ -1562,6 +1683,7 @@ final class AppModel {
 
 extension Notification.Name {
     static let paperFilesChanged = Notification.Name("PaperReader.paperFilesChanged")
+    static let lookChanged = Notification.Name("PaperReader.lookChanged")
     static let paperSupplementsChanged = Notification.Name("PaperReader.paperSupplementsChanged")
     /// object 为错误信息（String）
     static let libraryWriteFailed = Notification.Name("PaperReader.libraryWriteFailed")

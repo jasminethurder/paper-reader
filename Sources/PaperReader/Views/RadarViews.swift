@@ -24,6 +24,7 @@ struct TopicFeedView: View {
                 .padding(.vertical, 8)
                 list(topic, st)
             }
+            .background(Palette.paper.ignoresSafeArea())
             .navigationTitle(topic.name)
             .onChange(of: radar.selectedItem) { _, id in
                 if let id { radar.markSeen(id, in: topicId) }
@@ -164,6 +165,7 @@ struct TopicFeedView: View {
                 }
             }
             .listStyle(.inset)
+            .scrollContentBackground(.hidden)
         }
     }
 
@@ -192,8 +194,8 @@ struct RadarItemRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Circle().fill(Palette.accent).frame(width: 6, height: 6)
                     .opacity(item.seen || item.status != .new ? 0 : 1)
-                Text(item.titleZh ?? item.title)
-                    .font(.system(size: 13, weight: .semibold))
+                Text(title: item.titleZh ?? item.title)
+                    .font(.title(13.5))
                     .lineLimit(2)
                 Spacer(minLength: 0)
                 if let s = item.aiScore { ScoreDots(score: s) }
@@ -218,6 +220,7 @@ struct RadarItemRow: View {
     func meta(full: Bool) -> some View {
         HStack(spacing: 5) {
             Chip(text: item.kind.label, color: item.kind == .paper ? Palette.accent : (item.kind == .model ? .purple : .teal), symbol: item.kind.symbol)
+            if let v = item.venue { VenueChip(venue: v, showNote: full) }
             if item.status == .added { Chip(text: "已加入", color: .green, symbol: "checkmark") }
             if item.status == .later { Chip(text: "稍后读", color: .orange, symbol: "clock") }
             if item.status == .dismissed { Chip(text: "不感兴趣", color: .secondary) }
@@ -274,14 +277,17 @@ struct TopicDetailView: View {
 
     var body: some View {
         let radar = model.radar
-        if let id = radar.selectedItem, let it = radar.item(id, in: topicId) {
-            RadarItemDetail(item: it, topicId: topicId)
-                .id(it.id)
-        } else if let t = radar.topic(topicId) {
-            TopicOverview(topic: t)
-        } else {
-            WelcomeView()
+        Group {
+            if let id = radar.selectedItem, let it = radar.item(id, in: topicId) {
+                RadarItemDetail(item: it, topicId: topicId)
+                    .id(it.id)
+            } else if let t = radar.topic(topicId) {
+                TopicOverview(topic: t)
+            } else {
+                HomeView()
+            }
         }
+        .background(Palette.paper.ignoresSafeArea())
     }
 }
 
@@ -296,6 +302,7 @@ struct RadarItemDetail: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 6) {
                     Chip(text: item.kind.label, color: item.kind == .paper ? Palette.accent : (item.kind == .model ? .purple : .teal), symbol: item.kind.symbol)
+                    if let v = item.venue { VenueChip(venue: v) }
                     Text(item.source).font(.system(size: 12)).foregroundStyle(.secondary)
                     if let d = item.date { Text("· \(d.shortString)").font(.system(size: 12)).foregroundStyle(.secondary) }
                     if let up = item.upvotes, up > 0 {
@@ -306,7 +313,7 @@ struct RadarItemDetail: View {
                     Spacer()
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(item.titleZh ?? item.title).font(.system(size: 20, weight: .semibold)).textSelection(.enabled)
+                    Text(title: item.titleZh ?? item.title).font(.title(21)).textSelection(.enabled)
                     if item.titleZh != nil {
                         Text(item.title).font(.system(size: 14)).foregroundStyle(.secondary).textSelection(.enabled)
                     }

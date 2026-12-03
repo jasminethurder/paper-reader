@@ -7,17 +7,26 @@ import PaperCore
 final class ChatSession {
     let paperId: String
     @ObservationIgnored weak var app: AppModel?
+    /// 当前对话
     var messages: [ChatMessage] = []
+    /// 其他对话，最近的在前
+    private(set) var others: [ChatConversation] = []
     var isResponding = false
     var streamingReasoning = ""
     var statusText = ""
     /// 递增以通知界面刷新（流式更新时）
     var revision = 0
+    /// 改过的问题没得到回答：交还给输入框
+    var unsent: ChatMessage?
+    /// AI 引用的原文 → 所在页码（从 1 开始；0 = 在原文里没找到）
+    private(set) var sources: [String: Int] = [:]
+    private(set) var sourceRevision = 0
 
     @ObservationIgnored private var threadId: String?
     @ObservationIgnored private var threadKey: String = ""
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var fullText: String?
+    @ObservationIgnored private var sourceTask: Task<Void, Never>?
 
     init(paperId: String, model: AppModel) {
         self.paperId = paperId
@@ -25,26 +34,98 @@ final class ChatSession {
         load()
     }
 
-    private var url: URL? { app?.files(paperId).chat }
+    private var files: PaperFiles? { app?.files(paperId) }
 
     func load() {
-        guard let url, let data = try? Data(contentsOf: url), let h = try? JSONDecoder.iso.decode(ChatHistory.self, from: data) else { return }
-        messages = h.messages
+        guard let files else { return }
+        // 读不懂的文件改名留着，免得被下一次保存覆盖
+        if let data = try? Data(contentsOf: files.chat) {
+            if let h = try? JSONDecoder.iso.decode(ChatHistory.self, from: data) { messages = h.messages } else { LibraryStore.quarantine(files.chat) }
+        }
+        if let data = try? Data(contentsOf: files.chatArchive) {
+            if let a = try? JSONDecoder.iso.decode(ChatArchive.self, from: data) { others = a.conversations } else { LibraryStore.quarantine(files.chatArchive) }
+        }
     }
 
     func save() {
-        guard let url else { return }
+        guard let files else { return }
         var h = ChatHistory()
         h.messages = messages
-        try? JSONEncoder.pretty.encode(h).write(to: url, options: .atomic)
+        try? JSONEncoder.pretty.encode(h).write(to: files.chat, options: .atomic)
     }
 
-    func clear() {
-        stop()
+    /// 返回是否写成功
+    @discardableResult
+    private func saveOthers() -> Bool {
+        guard let files else { return false }
+        if others.isEmpty { try? FileManager.default.removeItem(at: files.chatArchive); return true }
+        var a = ChatArchive()
+        a.conversations = others
+        return (try? JSONEncoder.pretty.encode(a).write(to: files.chatArchive, options: .atomic)) != nil
+    }
+
+    // MARK: 多个对话
+
+    private var asConversation: ChatConversation { ChatConversation(messages: messages, updatedAt: messages.last?.createdAt ?? Date()) }
+
+    /// 换一个对话：当前的收进“其他对话”。先存档、后替换，中途退出或磁盘写满都不会丢
+    private func replaceCurrent(with new: ChatConversation?) {
+        if !messages.isEmpty {
+            others.insert(asConversation, at: 0)
+            guard saveOthers() else {
+                others.removeFirst()
+                app?.toast("当前对话没能存下来，先不切换（磁盘可能满了）", error: true)
+                return
+            }
+        }
+        messages = new?.messages ?? []
+        threadId = nil
+        save()
+        if let new {
+            others.removeAll { $0.id == new.id }
+            saveOthers()
+        }
+        revision += 1
+        resolveSources()
+    }
+
+    func startNew() {
+        guard !isResponding, !messages.isEmpty else { return }
+        replaceCurrent(with: nil)
+    }
+
+    func open(_ id: String) {
+        guard !isResponding, let c = others.first(where: { $0.id == id }) else { return }
+        replaceCurrent(with: c)
+    }
+
+    /// 删除“其他对话”中的一个，返回撤销用的闭包
+    func deleteConversation(_ id: String) -> (() -> Void)? {
+        guard let i = others.firstIndex(where: { $0.id == id }) else { return nil }
+        let c = others.remove(at: i)
+        saveOthers()
+        return { [weak self] in
+            guard let self, !self.others.contains(where: { $0.id == c.id }) else { return }
+            self.others.insert(c, at: min(i, self.others.count))
+            self.saveOthers()
+        }
+    }
+
+    /// 删除当前对话，返回撤销用的闭包
+    func deleteCurrent() -> (() -> Void)? {
+        guard !isResponding, !messages.isEmpty else { return nil }
+        let old = messages
         messages = []
         threadId = nil
         save()
         revision += 1
+        return { [weak self] in
+            guard let self else { return }
+            if self.messages.isEmpty, !self.isResponding { self.messages = old; self.save(); self.revision += 1 } else {
+                self.others.insert(ChatConversation(messages: old, updatedAt: old.last?.createdAt ?? Date()), at: 0)
+                self.saveOthers()
+            }
+        }
     }
 
     func stop() {
@@ -52,12 +133,49 @@ final class ChatSession {
         task = nil
     }
 
-    func send(_ text: String, quote: String? = nil, model: String?, effort: String?, webSearch: Bool) {
+    // MARK: 提问
+
+    /// 重新回答最后一个问题（可以先换模型或思考强度）
+    func regenerate(model: String?, effort: String?, webSearch: Bool) {
+        guard !isResponding, let i = messages.lastIndex(where: { $0.role == .user }) else { return }
+        let q = messages[i]
+        resend(from: q.id, text: q.text, quote: q.quote, model: model, effort: effort, webSearch: webSearch)
+    }
+
+    /// 修改某个问题后重新发送：它和它之后的内容都换掉。
+    /// 后面还有别的问答时，整个对话先收进“其他对话”；新的回答一个字都没出来（断网、马上点了停止）就恢复原样
+    func resend(from id: String, text: String, quote: String?, model: String?, effort: String?, webSearch: Bool) {
+        guard !isResponding, let i = messages.firstIndex(where: { $0.id == id }),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let old = messages
+        var kept: String?
+        if old[i...].filter({ $0.role == .user }).count > 1 {
+            let c = asConversation
+            others.insert(c, at: 0)
+            saveOthers()
+            kept = c.id
+        }
+        let restore = { [weak self] in
+            guard let self else { return }
+            self.messages = old
+            self.threadId = nil
+            if let kept { self.others.removeAll { $0.id == kept }; self.saveOthers() }
+            if old[i].text != text { self.unsent = ChatMessage(id: id, role: .user, text: text, quote: quote) }
+        }
+        messages.removeSubrange(i...)
+        // Codex 线程里还留着旧的问答，换一个新的
+        threadId = nil
+        send(text, quote: quote, model: model, effort: effort, webSearch: webSearch, onEmpty: restore)
+        if !isResponding { restore(); revision += 1 }
+    }
+
+    /// - Parameter onEmpty: 没有得到任何回答时调用，代替在对话里留下出错信息
+    func send(_ text: String, quote: String? = nil, model: String?, effort: String?, webSearch: Bool, onEmpty: (() -> Void)? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isResponding, let app, let paper = app.paper(paperId) else { return }
         let history = messages
         messages.append(ChatMessage(role: .user, text: trimmed, quote: quote))
-        var reply = ChatMessage(role: .assistant, text: "", model: model, effort: effort)
+        let reply = ChatMessage(role: .assistant, text: "", model: model, effort: effort)
         let replyId = reply.id
         messages.append(reply)
         isResponding = true
@@ -92,25 +210,31 @@ final class ChatSession {
                     self.threadId = try await CodexService.shared.startThread(opts)
                     r = try await self.runTurn(prompt, model: model, effort: effort, replyId: replyId, throttle: throttle)
                 }
-                reply.text = r.text
+                if let i = self.messages.firstIndex(where: { $0.id == replyId }), r.inputTokens + r.outputTokens > 0 {
+                    self.messages[i].inputTokens = r.inputTokens
+                    self.messages[i].outputTokens = r.outputTokens
+                }
                 self.setReply(replyId, text: r.text)
-            } catch is CancellationError {
-                self.appendNote(replyId, "（已停止）")
-            } catch CodexError.cancelled {
-                self.appendNote(replyId, "（已停止）")
             } catch {
-                if let i = self.messages.firstIndex(where: { $0.id == replyId }) {
+                let stopped = error is CancellationError || { if case CodexError.cancelled = error { return true } else { return false } }()
+                if let onEmpty, self.messages.first(where: { $0.id == replyId })?.text.isEmpty == true {
+                    onEmpty()
+                    self.app?.toast(stopped ? "已停止，恢复了原来的对话" : "没有得到新的回答，已恢复原来的对话", error: !stopped, detail: stopped ? nil : error.localizedDescription)
+                } else if stopped {
+                    self.appendNote(replyId, "（已停止）")
+                } else if let i = self.messages.firstIndex(where: { $0.id == replyId }) {
                     self.messages[i].failed = true
                     if self.messages[i].text.isEmpty { self.messages[i].text = "⚠️ " + error.localizedDescription }
                 }
                 // 下次重新建线程
-                self.threadId = nil
+                if !stopped { self.threadId = nil }
             }
             self.isResponding = false
             self.statusText = ""
             self.streamingReasoning = ""
             self.revision += 1
             self.save()
+            self.resolveSources()
             await self.app?.refreshRateLimit()
         }
     }
@@ -132,21 +256,69 @@ final class ChatSession {
     private func setReply(_ id: String, text: String) {
         guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
         if messages[i].text != text {
+            // 每多写完一个出处就去原文里找一次，回答还没写完也能点
+            let closed = text.components(separatedBy: "</src>").count
+            let more = closed != messages[i].text.components(separatedBy: "</src>").count
             messages[i].text = text
             if !text.isEmpty { statusText = "" }
             revision += 1
+            if more { resolveSources() }
         }
     }
 
     private func appendNote(_ id: String, _ note: String) {
         guard let i = messages.firstIndex(where: { $0.id == id }) else { return }
-        messages[i].text += messages[i].text.isEmpty ? note : "\n\n" + note
+        let text = SourceQuotes.dropUnfinished(messages[i].text)
+        messages[i].text = text.isEmpty ? note : text + "\n\n" + note
     }
 
-    func delete(_ id: String) {
-        messages.removeAll { $0.id == id }
+    /// 删除一条回答，连同它对应的问题；返回撤销用的闭包
+    func delete(_ id: String) -> (() -> Void)? {
+        guard !isResponding, let i = messages.firstIndex(where: { $0.id == id }) else { return nil }
+        let from = messages[i].role == .assistant && i > 0 && messages[i - 1].role == .user ? i - 1 : i
+        let removed = Array(messages[from...i])
+        messages.removeSubrange(from...i)
+        threadId = nil
         revision += 1
         save()
+        return { [weak self] in
+            guard let self else { return }
+            self.messages.insert(contentsOf: removed, at: min(from, self.messages.count))
+            self.threadId = nil
+            self.revision += 1
+            self.save()
+        }
+    }
+
+    // MARK: 出处
+
+    /// 在原文 PDF 里找到回答中引用的句子（后台进行，找到一个更新一个）
+    func resolveSources() {
+        guard let app else { return }
+        let pending = messages.filter { $0.role == .assistant }.flatMap { SourceQuotes.extract($0.text) }.filter { sources[$0] == nil }
+        guard !pending.isEmpty else { return }
+        let files = app.files(paperId)
+        guard FileManager.default.fileExists(atPath: files.originalPDF.path) else { return }
+        let key = paperId + "|" + PaperFileStamps.read(files, supplements: files.supplementaryPDFs).originalToken
+        let previous = sourceTask
+        sourceTask = Task { [weak self] in
+            await previous?.value
+            for q in pending {
+                guard let self, !Task.isCancelled else { return }
+                guard self.sources[q] == nil else { continue }
+                let pieces = await ParagraphMaps.shared.locate(q, key: key, pdf: files.originalPDF)
+                self.sources[q] = pieces?.first.map { $0.page + 1 } ?? 0
+                self.sourceRevision += 1
+            }
+        }
+    }
+
+    /// 复制、加入笔记时：出处换成“第 N 页”（笔记里可以点）；查过但原文里没有的留个提醒，还没查的去掉标记
+    func exported(_ text: String) -> String {
+        SourceQuotes.replace(text) { q in
+            guard let p = sources[q] else { return "" }
+            return p > 0 ? "（\(NoteLinks.pageLabel(page: p, doc: "original"))）" : "（未找到原句）"
+        }
     }
 }
 
@@ -159,6 +331,10 @@ final class AnnotationStore {
     var revision = 0
     /// 所有标注文件共用一个串行写队列，保证写入顺序
     private static let writeQueue = DispatchQueue(label: "annotations.write", qos: .utility)
+    /// 撤销管理器不持有目标对象；删除论文、换文献库时标注集合会释放，所以用一个一直存在的对象登记
+    private static let undoTarget = NSObject()
+    /// 撤销 / 重做之后通知上层（改动的论文可能不在眼前）
+    @ObservationIgnored var onUndo: ((String) -> Void)?
 
     init(url: URL) {
         self.url = url
@@ -171,17 +347,50 @@ final class AnnotationStore {
         }
     }
 
-    func add(_ a: PaperAnnotation) {
-        items.append(a)
-        changed()
+    func add(_ a: PaperAnnotation) { add([a]) }
+
+    func add(_ list: [PaperAnnotation]) {
+        perform(list.map { ($0.id, $0) }, name: list.first?.kind == .underline ? "下划线" : "高亮")
     }
 
     func update(_ a: PaperAnnotation) {
-        if let i = items.firstIndex(where: { $0.id == a.id }) { items[i] = a; changed() }
+        guard let old = items.first(where: { $0.id == a.id }), old != a else { return }
+        perform([(a.id, a)], name: old.note != a.note ? "编辑批注" : "修改标注")
     }
 
-    func remove(_ id: String) {
-        items.removeAll { $0.id == id }
+    func remove(_ id: String) { remove([id]) }
+
+    func remove(_ ids: [String]) {
+        perform(ids.filter { id in items.contains { $0.id == id } }.map { ($0, nil) }, name: ids.count > 1 ? "删除 \(ids.count) 条标注" : "删除标注")
+    }
+
+    /// 应用一组改动（nil = 删除）并登记撤销。按条记录而不是整份快照，多个窗口同时标注也不会互相覆盖
+    /// - Parameter manager: 正在撤销 / 重做时沿用同一个撤销管理器
+    private func perform(_ changes: [(String, PaperAnnotation?)], name: String, manager: UndoManager? = nil) {
+        guard !changes.isEmpty else { return }
+        var inverse: [(String, PaperAnnotation?)] = []
+        for (id, new) in changes {
+            let i = items.firstIndex { $0.id == id }
+            inverse.append((id, i.map { items[$0] }))
+            switch (i, new) {
+            case let (i?, new?): items[i] = new
+            case let (i?, nil): items.remove(at: i)
+            case let (nil, new?): items.append(new)
+            case (nil, nil): break
+            }
+        }
+        // 弹窗也会成为 key window，它有自己的撤销栈；撤销要登记在主窗口上
+        if let undo = manager ?? (NSApp.mainWindow ?? NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain })?.undoManager {
+            undo.registerUndo(withTarget: Self.undoTarget) { [weak self, weak undo] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let redoing = undo?.isRedoing == true
+                    self.perform(inverse.reversed(), name: name, manager: undo)
+                    self.onUndo?((redoing ? "已重做：" : "已撤销：") + name)
+                }
+            }
+            undo.setActionName(name)
+        }
         changed()
     }
 

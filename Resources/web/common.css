@@ -36,6 +36,39 @@
   }
 }
 
+/* 纸墨风格：暖白纸面、黛蓝、朱砂，和 app 里的 Palette 一致 */
+:root[data-look="ink"] {
+  --bg: #fffdf8;
+  --bg-soft: #f2ede2;
+  --fg: #26231e;
+  --fg-soft: #625c50;
+  --fg-faint: #908979;
+  --border: rgba(70, 55, 25, 0.13);
+  --accent: #35548f;
+  --accent-soft: rgba(53, 84, 143, 0.10);
+  --code-bg: rgba(70, 55, 25, 0.06);
+  --quote: #b23a2b;
+  --user-bubble: #35548f;
+  --theorem-bg: rgba(53, 84, 143, 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-look="ink"] {
+    --bg: #211f1d;
+    --bg-soft: #171615;
+    --fg: #e8e4dc;
+    --fg-soft: #b0aa9e;
+    --fg-faint: #857f74;
+    --border: rgba(255, 244, 220, 0.11);
+    --accent: #94ade8;
+    --accent-soft: rgba(148, 173, 232, 0.14);
+    --code-bg: rgba(255, 244, 220, 0.06);
+    --quote: #e2735f;
+    --user-bubble: #4e6db4;
+    --theorem-bg: rgba(148, 173, 232, 0.08);
+  }
+}
+
 html.transparent, html.transparent body { background: transparent; }
 
 * { box-sizing: border-box; }

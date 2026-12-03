@@ -265,7 +265,7 @@ struct WebPageReader: View {
         .controlSize(.small)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(.bar)
+        .background(Palette.bar)
     }
 
     var status: String {
@@ -298,7 +298,7 @@ struct WebPageReader: View {
         }
         .padding(30)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.background)
+        .background(Palette.pane)
     }
 
     /// 从分段文件读出已翻译的段落

@@ -52,6 +52,8 @@ struct PaperListView: View {
         })
         .listStyle(.inset)
         .alternatingRowBackgrounds(.disabled)
+        .scrollContentBackground(.hidden)
+        .background(Palette.paper.ignoresSafeArea())
         .navigationTitle(title)
         .navigationSubtitle(model.filter.isEmpty ? "\(papers.count) 篇" : "\(papers.count) 篇 · 已筛选")
         .searchable(text: $model.searchText, placement: .toolbar, prompt: "搜索标题、作者、标签、摘要")
@@ -73,7 +75,7 @@ struct PaperListView: View {
                 Button { showFilter.toggle() } label: {
                     Label("筛选", systemImage: model.filter.isEmpty ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
                 }
-                .help(model.filter.isEmpty ? "按年份、状态、翻译、评分筛选" : "筛选：" + model.filter.summary.joined(separator: "，"))
+                .help(model.filter.isEmpty ? "按年份、会议期刊、状态、翻译、评分筛选" : "筛选：" + model.filter.summary.joined(separator: "，"))
                 .popover(isPresented: $showFilter, arrowEdge: .bottom) {
                     FilterPopover(onSaveSmart: { showFilter = false; savingSmart = true }).environment(model)
                 }
@@ -98,7 +100,7 @@ struct PaperListView: View {
                             .controlSize(.small)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(.bar)
+                    .background(Palette.bar)
                 }
             }
         }
@@ -125,11 +127,6 @@ struct PaperListView: View {
         .onDeleteCommand { model.requestDelete(model.selection) }
         .splitGrip(.leading, width: 4)
         .splitGrip(.trailing, width: 7)
-        .onChange(of: model.selection) { old, new in
-            // 离开的论文：此时才把“待读”改成“在读”（避免在“待读”列表里一点就消失）
-            for id in old where !new.contains(id) { model.commitOpened(id) }
-            if new.count == 1, let id = new.first { model.markOpened(id) }
-        }
     }
 
     var title: String {
@@ -236,6 +233,35 @@ struct FilterPopover: View {
                     }
                 }
                 GridRow {
+                    Text("发表").foregroundStyle(.secondary)
+                    Picker("", selection: $model.filter.publicationState) {
+                        Text("全部").tag(PaperFilter.Translated.any)
+                        Text("已发表").tag(PaperFilter.Translated.yes)
+                        Text("预印本").tag(PaperFilter.Translated.no)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 200)
+                }
+                let venues = model.availableVenues
+                if !venues.isEmpty {
+                    GridRow {
+                        Text("出处").foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Picker("", selection: $model.filter.venue) {
+                                Text("全部会议和期刊").tag(String?.none)
+                                ForEach(venues, id: \.short) { Text("\($0.short)（\($0.count)）").tag(String?.some($0.short)) }
+                            }
+                            .labelsHidden().frame(width: 144)
+                            ForEach(["A", "B", "C"], id: \.self) { c in
+                                Toggle(c, isOn: Binding(
+                                    get: { model.filter.ccf.contains(c) },
+                                    set: { on in if on { model.filter.ccf.insert(c) } else { model.filter.ccf.remove(c) } }))
+                                .toggleStyle(.button)
+                                .help("CCF \(c) 类（第七版目录，2026）")
+                            }
+                        }
+                    }
+                }
+                GridRow {
                     Text("状态").foregroundStyle(.secondary)
                     HStack(spacing: 4) {
                         ForEach(ReadingStatus.allCases) { st in
@@ -283,7 +309,7 @@ struct FilterPopover: View {
             .controlSize(.small)
         }
         .padding(16)
-        .frame(width: 340)
+        .frame(width: 360)
     }
 }
 
@@ -299,7 +325,7 @@ struct FilterBar: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
-        .background(.bar)
+        .background(Palette.bar)
     }
 }
 
@@ -313,13 +339,14 @@ struct PaperRow: View {
                 Image(systemName: paper.status.symbol)
                     .font(.system(size: 9))
                     .foregroundStyle(paper.status == .finished ? .green : (paper.status == .reading ? Palette.accent : .secondary.opacity(0.6)))
-                Text(paper.displayTitle)
-                    .font(.system(size: 13, weight: .semibold))
+                Text(title: paper.displayTitle)
+                    .font(.title(13.5))
                     .lineLimit(2)
                     .foregroundStyle(.primary)
                 Spacer(minLength: 0)
                 if paper.starred {
                     Image(systemName: "star.fill").font(.system(size: 10)).foregroundStyle(.yellow)
+                        .transition(.scale(scale: 0.2).combined(with: .opacity))
                 }
             }
             if let zh = paper.titleZh, !zh.isEmpty {
@@ -332,7 +359,7 @@ struct PaperRow: View {
             // 栏宽不够时依次精简：全部标签 → 年份与分类 → 只保留状态图标
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 5) {
-                    if let y = paper.year { Chip(text: String(y)) }
+                    origin(note: true)
                     if let c = paper.primaryCategory { Chip(text: c, color: Palette.accent) }
                     ForEach(paper.tags.prefix(3), id: \.self) { t in
                         Chip(text: t, color: Palette.tagColor(t, custom: model.index.tagColors))
@@ -341,8 +368,13 @@ struct PaperRow: View {
                     statusBadges
                 }
                 HStack(spacing: 5) {
-                    if let y = paper.year { Chip(text: String(y)) }
+                    origin(note: true)
                     if let c = paper.primaryCategory { Chip(text: c, color: Palette.accent) }
+                    Spacer(minLength: 0)
+                    statusBadges
+                }
+                HStack(spacing: 5) {
+                    origin(note: false)
                     Spacer(minLength: 0)
                     statusBadges
                 }
@@ -367,6 +399,18 @@ struct PaperRow: View {
         }
         .padding(.vertical, 5)
         .animation(.snappy, value: model.job(paper.id, .translate)?.progress)
+        .animation(Motion.quick, value: paper.starred)
+        .animation(Motion.glide, value: paper.venue)
+    }
+
+    /// 正式发表的显示会议 / 期刊，其他的显示年份
+    @ViewBuilder
+    private func origin(note: Bool) -> some View {
+        if let v = paper.venue {
+            VenueChip(venue: v, showNote: note).fixedSize()
+        } else if let y = paper.year {
+            Chip(text: String(y)).fixedSize()
+        }
     }
 
     @ViewBuilder
@@ -422,6 +466,14 @@ struct PaperContextMenu: View {
                 Button(s.label) { for id in ids { model.update(id) { $0.status = s } } }
             }
         }
+        Menu("会议 / 期刊") {
+            Button(ids.count == 1 ? "重新查询" : "查询这 \(ids.count) 篇") { model.refreshVenues(ids) }
+            if let p = single {
+                Button("手动填写…") { model.venueEditing = p.id }
+                if p.publication?.manual == true { Button("恢复自动识别") { model.restoreVenue(p.id) } }
+            }
+            if single?.venue != nil || ids.count > 1 { Button("按预印本显示") { for id in ids { model.setVenue(id, nil) } } }
+        }
         Menu("移到文件夹") { MoveToFolderItems(ids: ids) }
         if ids.count > 1 { Button("自动归类所选的 \(ids.count) 篇…") { model.organize = OrganizeRequest(paperIds: ids.sorted()) } }
         Menu("同时放入") {
@@ -439,7 +491,7 @@ struct PaperContextMenu: View {
         }
         if let p = single {
             Divider()
-            Button("复制 BibTeX") { copyToPasteboard(model.bibtex(for: p)); model.toast("已复制 BibTeX") }
+            Menu("复制引用") { CopyCitationItems(ids: ids) }
             if let a = p.arxiv {
                 Button("复制 arXiv 链接") { copyToPasteboard(a.absURL.absoluteString) }
                 Button("在浏览器中打开") { NSWorkspace.shared.open(a.absURL) }
@@ -448,8 +500,31 @@ struct PaperContextMenu: View {
                 Button("在浏览器中打开") { NSWorkspace.shared.open(u) }
             }
             Button("在 Finder 中显示") { model.revealInFinder(p.id) }
+        } else {
+            Divider()
+            Menu("复制 \(ids.count) 篇的引用") { CopyCitationItems(ids: ids) }
         }
         Divider()
         Button("移到废纸篓…", role: .destructive) { model.requestDelete(ids) }
+    }
+}
+
+/// 复制引用的几种格式（右键菜单、信息面板、菜单栏共用）
+struct CopyCitationItems: View {
+    @Environment(AppModel.self) private var model
+    let ids: Set<String>
+    var body: some View {
+        ForEach(CitationStyle.allCases) { s in
+            Button(s.label) { model.copyCitations(ids, style: s) }
+        }
+        Button("BibTeX") { model.copyCitations(ids, style: nil) }
+        // 已正式发表的论文默认按会议 / 期刊引用，也可以要 arXiv 版
+        if ids.contains(where: { model.paper($0)?.venue != nil && model.paper($0)?.arxivId != nil }) {
+            Divider()
+            Menu("arXiv 预印本版") {
+                ForEach(CitationStyle.allCases) { s in Button(s.label) { model.copyCitations(ids, style: s, preprint: true) } }
+                Button("BibTeX") { model.copyCitations(ids, style: nil, preprint: true) }
+            }
+        }
     }
 }

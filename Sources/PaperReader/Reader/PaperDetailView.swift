@@ -97,39 +97,55 @@ struct PaperFileStamps: Equatable {
 
 struct PaperDetailView: View {
     @Environment(AppModel.self) private var model
-    let paperId: String
-    @Binding var columns: NavigationSplitViewVisibility
+    /// 这篇论文的阅读状态（主窗口里切到别的论文再回来时还在）
+    @Bindable var session: ReaderSession
     /// 在独立窗口中打开（没有侧边栏和列表）
     var standalone = false
 
-    @State private var mode: ReadingMode = .translated
-    @State private var tab: InspectorTab = .summary
-    @State private var originalCtl = PDFController()
-    @State private var translatedCtl = PDFController()
-    @State private var assist = SelectionAssist()
-    @State private var chatQuote: String?
-    @State private var searchText = ""
-    @State private var showSearch = false
     @State private var fileToken = UUID().uuidString
     @State private var supplementaryPDFs: [URL] = []
-    @State private var lastFocused: String = "original"
-    @State private var bilingualJump: BilingualJump?
-    @State private var initialized = false
     @State private var stamps = PaperFileStamps()
     @FocusState private var searchFocused: Bool
-    /// 划词浮窗属于哪个 PDF（"original" / "translated"），nil 表示放在右下角
-    @State private var assistDoc: String?
-    @State private var showGoToPage = false
-    /// “网页 / 网页翻译”模式共用的网页（切换模式不重新加载）
-    @State private var livePage = LivePageHolder()
     @AppStorage("reader.navTab") private var navTab = "outline"
+
+    var paperId: String { session.paperId }
+    var mode: ReadingMode { get { session.mode } nonmutating set { session.mode = newValue } }
+    var originalCtl: PDFController { session.originalCtl }
+    var translatedCtl: PDFController { session.translatedCtl }
+    var assist: SelectionAssist { session.assist }
+    var assistDoc: String? { get { session.assistDoc } nonmutating set { session.assistDoc = newValue } }
+    var lastFocused: String { get { session.lastFocused } nonmutating set { session.lastFocused = newValue } }
+    var showGoToPage: Bool { get { session.showGoToPage } nonmutating set { session.showGoToPage = newValue } }
+    var showSearch: Bool { get { session.showSearch } nonmutating set { session.showSearch = newValue } }
+    var searchText: String { get { session.searchText } nonmutating set { session.searchText = newValue } }
+    var livePage: LivePageHolder { session.livePage }
 
     var paper: Paper? { model.paper(paperId) }
     var files: PaperFiles { model.files(paperId) }
 
     var body: some View {
-        @Bindable var model = model
         if let paper {
+            observed(layout(paper), paper)
+                // 段落地图：悬停联动、看某一段的译文、AI 出处换算到译文
+                .task(id: paragraphKey(paper)) { await loadParagraphs(paper) }
+                // 对照模式：后台计算段落对齐
+                .task(id: alignmentKey(paper)) { await computeAlignment(paper) }
+                .task(id: paperId) { await autosave() }
+                .task(id: session.searchText) { await liveSearch() }
+                .onChange(of: session.requestTick, initial: true) { performRequest() }
+                .onReceive(NotificationCenter.default.publisher(for: .saveReaderState)) { _ in saveProgress(); saveWebPosition() }
+                .focusedSceneValue(\.readerActions, readerActions)
+                .onDisappear { saveProgress(); saveWebPosition() }
+        }
+    }
+
+    private func layout(_ paper: Paper) -> some View {
+        @Bindable var model = model
+        return VStack(spacing: 0) {
+            if !standalone, model.tabs.open.count > 1 {
+                ReaderTabStrip(activeId: paperId)
+                Divider()
+            }
             HStack(spacing: 0) {
                 if showsNavPanel(paper) {
                     PDFNavPanel(controller: activeController, tab: $navTab)
@@ -139,66 +155,72 @@ struct PaperDetailView: View {
                 }
                 readerContent(paper)
             }
-                .splitGrip(.trailing, width: 8, enabled: model.settings.showInspector)
-                .inspector(isPresented: $model.settings.showInspector) {
-                    InspectorView(paperId: paperId, tab: $tab, chatQuote: $chatQuote, onJump: jump, onJumpToPage: jumpToPage)
-                        .splitGrip(.leading, width: 5)
-                        .inspectorColumnWidth(min: 320, ideal: 400, max: 680)
-                }
-                .toolbar { toolbar(paper) }
-                .navigationTitle(paper.displayTitle)
-                .onAppear {
-                    supplementaryPDFs = files.supplementaryPDFs
-                    refreshStamps()
-                    setup(paper)
-                    #if DEMO
-                    DemoHooks.shared.originalCtl = originalCtl
-                    DemoHooks.shared.translatedCtl = translatedCtl
-                    #endif
-                }
-                #if DEMO
-                .onChange(of: DemoHooks.shared.modeTick) { _, _ in if let m = DemoHooks.shared.readingMode { mode = m } }
-                #endif
-                .onReceive(NotificationCenter.default.publisher(for: .paperFilesChanged)) { n in
-                    if (n.object as? String) == paperId {
-                        fileToken = UUID().uuidString
-                        refreshStamps()
-                        if mode == .original, paper.translation.hasPDF, model.settings.defaultReadingMode == .translated { mode = .translated }
-                    }
-                }
-                .onReceive(NotificationCenter.default.publisher(for: .paperSupplementsChanged)) { notification in
-                    guard (notification.object as? String) == paperId else { return }
-                    supplementaryPDFs = files.supplementaryPDFs
-                    refreshStamps()
-                    if mode == .bilingual || (mode == .translated && !paper.translation.hasPDF) { mode = .original }
-                }
-                // 兜底：下载 / 翻译任务结束、译文状态变化时重新检查文件
-                .onChange(of: model.isRunning(paperId, .download)) { refreshStamps() }
-                .onChange(of: paper.translation.hasPDF) { refreshStamps() }
-                .onChange(of: paper.translation.hasBilingual) { refreshStamps() }
-                .onChange(of: mode) { old, new in
-                    if !new.isPDF || assistDoc != nil { originalCtl.clearAssistAnchor(); translatedCtl.clearAssistAnchor(); assistDoc = nil }
-                    showGoToPage = false
-                    if old.isWeb && !new.isWeb { saveWebPosition() }
-                }
-                .onChange(of: assist.visible) { _, visible in
-                    if !visible { originalCtl.clearAssistAnchor(); translatedCtl.clearAssistAnchor() }
-                }
-                .onChange(of: model.settings.clickToLocate) { _, on in originalCtl.clickToLocate = on; translatedCtl.clickToLocate = on }
-                // 定时保存阅读位置（以前只在离开时保存，崩溃或强制退出会丢失）
-                .task(id: paperId) {
-                    while !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: 20_000_000_000)
-                        if Task.isCancelled { break }
-                        saveProgress()
-                    }
-                }
-                // 对照模式：后台计算段落对齐
-                .task(id: alignmentKey(paper)) { await computeAlignment(paper) }
-                .onReceive(NotificationCenter.default.publisher(for: .saveReaderState)) { _ in saveProgress(); saveWebPosition() }
-                .focusedSceneValue(\.readerActions, readerActions)
-                .onDisappear { saveProgress(); saveWebPosition() }
         }
+        .splitGrip(.trailing, width: 8, enabled: model.settings.showInspector)
+        .inspector(isPresented: $model.settings.showInspector) {
+            InspectorView(paperId: paperId, tab: $session.tab, chatQuote: $session.chatQuote, onJump: jump, onJumpToPage: jumpToPage, onSource: showSource)
+                .splitGrip(.leading, width: 5)
+                .inspectorColumnWidth(min: 320, ideal: 400, max: 680)
+        }
+        .toolbar { toolbar(paper) }
+        .navigationTitle(paper.displayTitle)
+    }
+
+    /// 文件、设置、阅读模式变化时的处理
+    private func observed(_ content: some View, _ paper: Paper) -> some View {
+        content
+            .onAppear {
+                supplementaryPDFs = files.supplementaryPDFs
+                refreshStamps()
+                setup(paper)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .paperFilesChanged)) { n in
+                if (n.object as? String) == paperId {
+                    fileToken = UUID().uuidString
+                    refreshStamps()
+                    if mode == .original, paper.translation.hasPDF, model.settings.defaultReadingMode == .translated { mode = .translated }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .paperSupplementsChanged)) { notification in
+                guard (notification.object as? String) == paperId else { return }
+                supplementaryPDFs = files.supplementaryPDFs
+                refreshStamps()
+                if mode == .bilingual || (mode == .translated && !paper.translation.hasPDF) { mode = .original }
+            }
+            // 兜底：下载 / 翻译任务结束、译文状态变化时重新检查文件
+            .onChange(of: model.isRunning(paperId, .download)) { refreshStamps() }
+            .onChange(of: paper.translation.hasPDF) { refreshStamps() }
+            .onChange(of: paper.translation.hasBilingual) { refreshStamps() }
+            .onChange(of: session.mode) { old, new in
+                if !new.isPDF || assistDoc != nil { originalCtl.clearAssistAnchor(); translatedCtl.clearAssistAnchor(); assistDoc = nil }
+                showGoToPage = false
+                if old.isWeb && !new.isWeb { saveWebPosition() }
+            }
+            .onChange(of: assist.visible) { _, visible in
+                if !visible { originalCtl.clearAssistAnchor(); translatedCtl.clearAssistAnchor() }
+            }
+            .onChange(of: model.settings.clickToLocate) { _, on in originalCtl.clickToLocate = on; translatedCtl.clickToLocate = on }
+            .onChange(of: model.settings.hoverParagraph) { _, on in originalCtl.hoverParagraph = on; translatedCtl.hoverParagraph = on }
+    }
+
+    /// 定时保存阅读位置（以前只在离开时保存，崩溃或强制退出会丢失）
+    private func autosave() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            if Task.isCancelled { break }
+            // 停留了 20 秒，算是在读了（双语、网页模式没有滚动记录，也靠它把预览标签留下来）
+            if NSApp.isActive { model.tabs.pin(paperId) }
+            saveProgress()
+        }
+    }
+
+    /// 边输入边查找
+    private func liveSearch() async {
+        let text = session.searchText
+        guard session.showSearch, text != activeController.searchText else { return }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        guard !Task.isCancelled, session.showSearch, text != activeController.searchText else { return }
+        if text.trimmingCharacters(in: .whitespaces).isEmpty { activeController.clearSearch() } else { activeController.search(text) }
     }
 
     /// 这篇论文可以用的阅读模式（网页导入的论文多“网页”“网页翻译”）
@@ -244,12 +266,62 @@ struct PaperDetailView: View {
             paperId: paperId, mode: mode, modes: availableModes, isPDF: isPDFMode,
             canGoBack: isPDFMode && ctl.canGoBack, canGoForward: isPDFMode && ctl.canGoForward,
             navVisible: model.settings.showPDFNav,
-            setMode: { m in mode = m },
+            setMode: { m in chooseMode(m) },
             goBack: { activeController.goBack() },
             goForward: { activeController.goForward() },
             goToPage: { openGoToPage() },
-            toggleNav: { withAnimation(.snappy(duration: 0.2)) { model.settings.showPDFNav.toggle() } }
+            toggleNav: { withAnimation(.snappy(duration: 0.2)) { model.settings.showPDFNav.toggle() } },
+            openInspector: { openInspector($0) },
+            standalone: standalone
         )
+    }
+
+    /// ⌘K 的全文结果、AI 回答里的出处等：等界面就绪后再执行
+    func performRequest() {
+        guard session.request != nil else { return }
+        DispatchQueue.main.async {
+            guard let request = session.takeRequest(), let p = paper else { return }
+            switch request {
+            case .find(let text, let translated):
+                if translated, !(p.translation.hasPDF && stamps.translatedExists) {
+                    if p.translation.hasBilingual { session.mode = .bilingual }
+                    return
+                }
+                let target: ReadingMode = translated ? .translated : .original
+                if mode != target && mode != .sideBySide { session.mode = target }
+                lastFocused = translated ? "translated" : "original"
+                session.searchText = text
+                session.showSearch = true
+                (translated ? translatedCtl : originalCtl).search(text)
+            case .tab(let t): openInspector(t)
+            case .annotation(let doc, let id):
+                openInspector(.annotations)
+                if let a = model.annotationStore(for: paperId, doc: doc).items.first(where: { $0.id == id }) { jump(doc, a) }
+            case .source(let quote): showSource(quote)
+            }
+        }
+    }
+
+    func openInspector(_ t: InspectorTab) {
+        session.tab = t
+        if !model.settings.showInspector { withAnimation { model.settings.showInspector = true } }
+    }
+
+    /// 在 PDF 里找到 AI 引用的那句原文。正在看中文时，高亮译文里对应的那一段
+    func showSource(_ quote: String) {
+        let pid = paperId, url = files.originalPDF, token = stamps.originalToken
+        guard stamps.originalExists else { model.toast("原文 PDF 不在本地，无法定位", error: true); return }
+        Task {
+            let pieces = await ParagraphMaps.shared.locate(quote, key: pid + "|" + token, pdf: url)
+            guard let pieces, let first = pieces.first else { model.toast("没有在原文里找到这句话（可能被改写过）", error: true); return }
+            if mode == .translated, let unit = originalCtl.paragraphs?.unit(page: first.page, index: first.location + first.length / 2) ?? nil,
+               let target = translatedCtl.paragraphs?.pieces[unit], !target.isEmpty {
+                translatedCtl.reveal(target)
+                return
+            }
+            if mode != .original && mode != .sideBySide { session.mode = .original }
+            originalCtl.reveal(pieces)
+        }
     }
 
     func openGoToPage() {
@@ -268,13 +340,13 @@ struct PaperDetailView: View {
                     if stamps.originalExists {
                         pdfPane(doc: "original", url: files.originalPDF, token: stamps.originalToken, ctl: originalCtl, paper: p)
                     } else {
-                        TranslationStatusView(paperId: paperId, mode: $mode)
+                        TranslationStatusView(paperId: paperId, mode: modeBinding, originalExists: stamps.originalExists)
                     }
                 case .translated:
                     if p.translation.hasPDF && stamps.translatedExists {
                         pdfPane(doc: "translated", url: files.translatedPDF, token: stamps.translatedToken, ctl: translatedCtl, paper: p)
                     } else {
-                        TranslationStatusView(paperId: paperId, mode: $mode)
+                        TranslationStatusView(paperId: paperId, mode: modeBinding, originalExists: stamps.originalExists)
                     }
                 case .sideBySide:
                     if p.translation.hasPDF && stamps.originalExists && stamps.translatedExists {
@@ -290,7 +362,7 @@ struct PaperDetailView: View {
                                 .splitGrip(.leading, width: 5)
                         }
                     } else {
-                        TranslationStatusView(paperId: paperId, mode: $mode)
+                        TranslationStatusView(paperId: paperId, mode: modeBinding, originalExists: stamps.originalExists)
                     }
                 case .web, .webTranslated:
                     if let s = p.sourceURL, let url = URL(string: s) {
@@ -300,15 +372,15 @@ struct PaperDetailView: View {
                                       onTranslate: { handle(.translate, text: $0, page: 0) },
                                       onAsk: { askAbout($0) })
                     } else {
-                        TranslationStatusView(paperId: paperId, mode: $mode)
+                        TranslationStatusView(paperId: paperId, mode: modeBinding, originalExists: stamps.originalExists)
                     }
                 case .bilingual:
                     if p.translation.hasBilingual && stamps.bilingualExists {
-                        BilingualView(paperId: paperId, token: fileToken, jump: bilingualJump,
+                        BilingualView(paperId: paperId, token: fileToken, jump: session.bilingualJump,
                                       onAsk: { askAbout($0) },
                                       onTranslate: { handle(.translate, text: $0, page: 0) })
                     } else {
-                        TranslationStatusView(paperId: paperId, mode: $mode)
+                        TranslationStatusView(paperId: paperId, mode: modeBinding, originalExists: stamps.originalExists)
                     }
                 }
             }
@@ -334,8 +406,8 @@ struct PaperDetailView: View {
         let store = model.annotationStore(for: paperId, doc: doc)
         return PDFKitView(url: url, reloadToken: token,
                           controller: ctl, store: store, annotationRevision: store.revision,
-                          initialPosition: Self.savedPosition(paper, doc: doc), dark: model.settings.pdfDarkMode,
-                          scrollPeer: scrollPeer, counterpart: counterpart, supplementaryPDFs: supplementaryPDFs)
+                          initialPosition: Self.savedPosition(paper, doc: doc), theme: model.settings.pdfTheme,
+                          scrollPeer: scrollPeer, counterpart: counterpart, supplementaryPDFs: supplementaryPDFs, translated: doc == "translated")
             .overlay {
                 if ctl.isLoading && ctl.pageCount == 0 {
                     ProgressView().controlSize(.small)
@@ -343,7 +415,7 @@ struct PaperDetailView: View {
             }
             // 页码、浮窗放在单独的子视图里：翻页、滚动时只刷新它们，不会让整个阅读区（工具栏、侧栏、两个 PDF）重新计算
             .overlay(alignment: .bottomLeading) {
-                PageIndicator(ctl: ctl, isActive: ctl === activeController, showGoToPage: $showGoToPage) {
+                PageIndicator(ctl: ctl, isActive: ctl === activeController, showGoToPage: $session.showGoToPage) {
                     lastFocused = doc
                     openGoToPage()
                 }
@@ -353,13 +425,20 @@ struct PaperDetailView: View {
                     AssistOverlay(ctl: ctl, assist: assist,
                                   onAsk: { askAbout(assist.text); assist.close() },
                                   onNote: { appendNote(assist.text, page: nil, extra: assist.result); assist.close() })
+                } else if model.settings.selectionBar {
+                    SelectionBarOverlay(ctl: ctl, translated: doc == "translated")
                 }
             }
+            .overlay(alignment: .top) { if doc == "translated", brokenTranslation { BrokenPDFNotice { model.recompile(paperId) } } }
             .onAppear {
+                ctl.hoverParagraph = model.settings.hoverParagraph
+                ctl.citations = citationActions
+                ctl.onAnnotated = { model.tabs.pin(paperId) }
+                ctl.onPeek = { unit, rect in peek(unit, rect: rect, ctl: ctl, doc: doc) }
                 ctl.onAction = { action, text, page in handle(action, text: text, page: page, from: doc) }
                 ctl.onSelectionFinished = { text, page in
-                    guard model.settings.translateOnSelect, text.count >= 2, text.count <= 2000 else { return }
                     lastFocused = doc
+                    guard model.settings.translateOnSelect, text.count >= 2, text.count <= 2000 else { return }
                     handle(.translate, text: text, page: page, from: doc)
                 }
                 ctl.clickToLocate = model.settings.clickToLocate
@@ -381,12 +460,12 @@ struct PaperDetailView: View {
     func toolbar(_ p: Paper) -> some ToolbarContent {
         ToolbarItemGroup(placement: .navigation) {
             if !standalone {
-                Button {
-                    withAnimation { columns = columns == .detailOnly ? .all : .detailOnly }
-                } label: {
-                    Label("专注阅读", systemImage: columns == .detailOnly ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                Button { model.goHome() } label: { Label("首页", systemImage: "house") }
+                    .help("回到案头、书架或星图（⌥⌘1–3）")
+                Button { model.focusReading.toggle() } label: {
+                    Label("专注阅读", systemImage: model.focusReading ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                 }
-                .help(columns == .detailOnly ? "显示侧边栏与列表" : "专注阅读（隐藏侧边栏与列表）")
+                .help(model.focusReading ? "显示侧边栏与列表（⇧⌘F）" : "专注阅读：隐藏侧边栏与列表（⇧⌘F）")
             }
             if mode.isPDF {
                 Button {
@@ -398,7 +477,7 @@ struct PaperDetailView: View {
             }
         }
         ToolbarItem(placement: .principal) {
-            Picker("阅读模式", selection: $mode) {
+            Picker("阅读模式", selection: modeBinding) {
                 ForEach(availableModes) { m in
                     Label(m.label, systemImage: m.symbol).labelStyle(.titleOnly).tag(m).help(m.help)
                 }
@@ -443,12 +522,17 @@ struct PaperDetailView: View {
                     Button("缩小") { activeController.zoomOut() }.keyboardShortcut("-", modifiers: .command)
                     Button("适合宽度") { activeController.fitWidth() }.keyboardShortcut("0", modifiers: .command)
                     Divider()
-                    Toggle("夜间模式（反色）", isOn: Binding(get: { model.settings.pdfDarkMode }, set: { model.settings.pdfDarkMode = $0 }))
+                    Picker("页面颜色", selection: Binding(get: { model.settings.pdfTheme }, set: { model.settings.pdfTheme = $0; model.settings.pdfDarkMode = $0 == .dark })) {
+                        ForEach(PDFTheme.allCases) { Text($0.label).tag($0) }
+                    }
+                    Divider()
+                    Toggle("选中文字后显示工具条", isOn: Binding(get: { model.settings.selectionBar }, set: { model.settings.selectionBar = $0 }))
                     Toggle("选中文字后自动翻译", isOn: Binding(get: { model.settings.translateOnSelect }, set: { model.settings.translateOnSelect = $0 }))
                     if mode == .sideBySide {
                         Divider()
                         Toggle("同步滚动", isOn: Binding(get: { model.settings.syncScroll }, set: { model.settings.syncScroll = $0 }))
                         Toggle("点击段落定位另一侧", isOn: Binding(get: { model.settings.clickToLocate }, set: { model.settings.clickToLocate = $0 }))
+                        Toggle("悬停时标出两侧对应段落", isOn: Binding(get: { model.settings.hoverParagraph }, set: { model.settings.hoverParagraph = $0 }))
                         Text(originalCtl.alignedAnchors > 0 ? "已按段落对齐（\(originalCtl.alignedAnchors) 处锚点）" : "按页码比例对齐")
                     }
                 } label: {
@@ -505,7 +589,7 @@ struct PaperDetailView: View {
             } label: {
                 Label(p.translation.status == .done ? "已翻译" : "翻译", systemImage: p.translation.status == .done ? "checkmark.seal" : "character.book.closed.zh")
             } primaryAction: {
-                if p.translation.status == .done { mode = p.translation.hasPDF ? .translated : .bilingual } else { model.translate(paperId) }
+                if p.translation.status == .done { chooseMode(p.translation.hasPDF ? .translated : .bilingual) } else { model.translate(paperId) }
             }
             .help(p.translation.status == .done ? "已翻译（点击查看，右侧箭头可重新翻译）" : "翻译为中文（⌘⇧T）")
         }
@@ -516,7 +600,7 @@ struct PaperDetailView: View {
     var searchBar: some View {
         let ctl = activeController
         HStack(spacing: 4) {
-            TextField("在 PDF 中查找", text: $searchText)
+            TextField("在 PDF 中查找", text: $session.searchText)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 160)
                 .focused($searchFocused)
@@ -571,18 +655,41 @@ struct PaperDetailView: View {
     // MARK: 行为
 
     func setup(_ p: Paper) {
-        guard !initialized else { return }
-        initialized = true
-        let pref = model.settings.defaultReadingMode
-        if (pref == .translated || pref == .sideBySide) && !p.translation.hasPDF {
+        // 上次因为译文还没好而临时换了模式：重新判断
+        guard !session.initialized || session.fallbackMode else { return }
+        session.initialized = true
+        let remembered = model.settings.rememberMode ? p.readerMode.flatMap(ReadingMode.init).flatMap { availableModes.contains($0) ? $0 : nil } : nil
+        let wanted = remembered ?? model.settings.defaultReadingMode
+        mode = wanted
+        session.fallbackMode = true
+        if (wanted == .translated || wanted == .sideBySide) && !p.translation.hasPDF {
             mode = p.translation.hasBilingual ? .bilingual : .original
-        } else if pref == .bilingual && !p.translation.hasBilingual {
+        } else if wanted == .bilingual && !p.translation.hasBilingual {
             mode = .original
         } else {
-            mode = pref
+            session.fallbackMode = false
         }
         if p.translation.status != .done && model.job(paperId, .translate) != nil { mode = .translated }
+        for (doc, ctl) in [("original", originalCtl), ("translated", translatedCtl)] {
+            for layout in PDFController.Layout.allCases where ctl.scales[layout] == nil {
+                if let z = p.readingPosition[Self.zoomKey(doc, layout)], z.isFinite, z > 0.1, z < 20 { ctl.scales[layout] = CGFloat(z) }
+            }
+        }
     }
+
+    /// 用户自己切换阅读模式：记住，下次打开这篇论文时还用它
+    func chooseMode(_ m: ReadingMode) {
+        mode = m
+        session.fallbackMode = false
+        model.tabs.pin(paperId)
+        guard let p = paper else { return }
+        // 还没有译文时看原文不算偏好，译好后照常按默认模式打开
+        let onlyChoice = m == .original && !p.translation.hasPDF && !p.translation.hasBilingual
+        let value = onlyChoice ? nil : m.rawValue
+        if p.readerMode != value { model.update(paperId) { $0.readerMode = value } }
+    }
+
+    var modeBinding: Binding<ReadingMode> { Binding(get: { session.mode }, set: { chooseMode($0) }) }
 
     func saveProgress() {
         let original = originalCtl.scrollPosition, translated = translatedCtl.scrollPosition
@@ -606,8 +713,17 @@ struct PaperDetailView: View {
                 p.readingPosition["translated"] = Self.encode(position)
             }
             if let progress { p.readProgress = (progress * 1000).rounded() / 1000 }
+            for (doc, ctl) in [("original", originalCtl), ("translated", translatedCtl)] where ctl.pageCount > 0 {
+                // 没有手动缩放过（适合宽度）就不记
+                for layout in PDFController.Layout.allCases {
+                    p.readingPosition[Self.zoomKey(doc, layout)] = ctl.scales[layout].map { (Double($0) * 1000).rounded() / 1000 }
+                }
+            }
         }
+        if session.wasRead { model.tabs.pin(paperId) }
     }
+
+    static func zoomKey(_ doc: String, _ layout: PDFController.Layout) -> String { "zoom.\(doc)" + (layout == .split ? ".split" : "") }
 
     static func encode(_ position: PDFScrollPosition) -> Double {
         Double(position.page) + (Double(position.offset) * 1000).rounded() / 1000
@@ -635,6 +751,66 @@ struct PaperDetailView: View {
         if originalCtl.lastReadingUse >= translatedCtl.lastReadingUse { originalCtl.coordinator?.realign() } else { translatedCtl.coordinator?.realign() }
     }
 
+    // MARK: 段落地图
+
+    func paragraphKey(_ p: Paper) -> String {
+        guard mode.isPDF, p.translation.hasBilingual || p.translation.hasPDF else { return "" }
+        return "\(stamps.originalToken)|\(stamps.translatedToken)|\(p.translation.hasPDF)"
+    }
+
+    func loadParagraphs(_ p: Paper) async {
+        let key = paragraphKey(p)
+        guard !key.isEmpty else { return }
+        // 先让 PDF 显示出来，再在后台算
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        guard !Task.isCancelled else { return }
+        let files = files
+        if stamps.originalExists {
+            let e = await ParagraphMaps.shared.entry(key: paperId + "|o|" + key, pdf: files.originalPDF, segments: files.segments, translated: false)
+            guard !Task.isCancelled else { return }
+            originalCtl.paragraphs = e?.map
+            originalCtl.canPeek = e?.map.isEmpty == false && stamps.bilingualExists
+        }
+        if p.translation.hasPDF, stamps.translatedExists {
+            let e = await ParagraphMaps.shared.entry(key: paperId + "|t|" + key, pdf: files.translatedPDF, segments: files.segments, translated: true)
+            guard !Task.isCancelled else { return }
+            translatedCtl.paragraphs = e?.map
+            translatedCtl.canPeek = e?.map.isEmpty == false && stamps.bilingualExists
+            session.brokenTranslation = e?.missingCJK == true && p.hasSource
+        }
+    }
+
+    var brokenTranslation: Bool { session.brokenTranslation && model.job(paperId, .translate) == nil }
+
+    /// 在段落旁边弹出它的译文（正在看原文时）或原文（正在看译文时）
+    func peek(_ unit: Int?, rect: NSRect, ctl: PDFController, doc: String) {
+        guard let view = ctl.view else { return }
+        guard let unit, ParagraphPeek.show(unit: unit, bilingual: files.bilingual, version: stamps.translatedToken + fileToken, translated: doc == "translated",
+                           fontSize: max(13, model.settings.bilingualFontSize - 1), relativeTo: rect, of: view,
+                           actions: .init(copy: { copyToPasteboard($0); model.toast("已复制") },
+                                          openBilingual: { key in
+                                              chooseMode(.bilingual)
+                                              session.bilingualJump = BilingualJump(key: key, hid: nil)
+                                          })) else {
+            model.toast(doc == "translated" ? "这里没有对上原文段落（图表、参考文献等没有）" : "这里没有对上译文段落（图表、参考文献等没有）")
+            return
+        }
+    }
+
+    var citationActions: CitationActions {
+        CitationActions(
+            find: { entry in model.papers.first { entry.matches($0) } },
+            open: { p in if standalone { model.activateTab(p.id); NSApp.activate() } else { model.tabs.pin(paperId); model.activateTab(p.id) } },
+            add: { entry in
+                guard let id = entry.arxivId else { return }
+                if model.addArxiv(id, reveal: false) != nil { model.toast("正在下载：\((entry.title ?? id).prefix(50))") }
+            },
+            search: { entry in
+                model.addSheetPrefill = entry.title ?? ""
+                model.showAddSheet = true
+            })
+    }
+
     func handle(_ action: SelectionAction, text: String, page: Int, from doc: String? = nil) {
         switch action {
         case .translate, .explain:
@@ -651,8 +827,10 @@ struct PaperDetailView: View {
             assist.run(action, text: text, ctx: model.paperContext(p), model: model.settings.chatModel.isEmpty ? nil : model.settings.chatModel)
         case .ask:
             askAbout(text)
+            (doc == "translated" ? translatedCtl : originalCtl).selectionAnchor = nil
         case .note:
             appendNote(text, page: page, extra: nil, doc: doc)
+            (doc == "translated" ? translatedCtl : originalCtl).selectionAnchor = nil
         default:
             break
         }
@@ -669,9 +847,8 @@ struct PaperDetailView: View {
     }
 
     func askAbout(_ text: String) {
-        chatQuote = text
-        tab = .chat
-        if !model.settings.showInspector { withAnimation { model.settings.showInspector = true } }
+        session.chatQuote = text
+        openInspector(.chat)
     }
 
     /// - Parameter doc: 摘录来自哪份 PDF（决定笔记里“第 N 页”链接跳到哪里）
@@ -706,7 +883,7 @@ struct PaperDetailView: View {
     func jump(_ doc: String, _ a: PaperAnnotation) {
         if doc == "bilingual" {
             if mode != .bilingual { mode = .bilingual }
-            bilingualJump = BilingualJump(key: a.anchor ?? "", hid: a.id)
+            session.bilingualJump = BilingualJump(key: a.anchor ?? "", hid: a.id)
             return
         }
         let page = a.page
@@ -735,6 +912,7 @@ struct TranslationStatusView: View {
     @Environment(AppModel.self) private var model
     let paperId: String
     @Binding var mode: ReadingMode
+    var originalExists = true
 
     var body: some View {
         let p = model.paper(paperId)
@@ -760,6 +938,8 @@ struct TranslationStatusView: View {
                     Text("翻译完成后会自动编译成中文 PDF。你可以先切换到「原文」阅读，或在右侧让 AI 先做精读总结。")
                         .font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
                 }
+            } else if let p, !originalExists, mode == .original || p.translation.status == .none {
+                missingOriginal(p)
             } else if let p {
                 VStack(spacing: 14) {
                     Image(systemName: p.translation.status == .failed ? "exclamationmark.triangle" : "character.book.closed.zh")
@@ -797,7 +977,28 @@ struct TranslationStatusView: View {
         }
         .padding(30)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.background)
+        .background(Palette.pane)
+    }
+
+    /// 原文 PDF 不在本地：没下载完，或文件被移走了
+    func missingOriginal(_ p: Paper) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: p.arxiv != nil ? "arrow.down.doc" : "questionmark.folder").font(.system(size: 40, weight: .light)).foregroundStyle(Palette.accent)
+            Text(p.arxiv != nil ? "原文还没有下载" : "找不到原文 PDF").font(.title3.weight(.semibold))
+            Text(p.arxiv != nil ? "上次下载没有完成（断网、退出或取消）。下载完成后会按设置自动翻译。" : "文件可能被移走或删除了，可以在 Finder 中查看这篇论文的文件夹。")
+                .font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
+            HStack {
+                if let a = p.arxiv {
+                    Button { model.download(paperId) } label: { Label("重新下载", systemImage: "arrow.clockwise").padding(.horizontal, 8) }
+                        .buttonStyle(.borderedProminent)
+                    Button("打开 arXiv 页面") { NSWorkspace.shared.open(a.absURL) }
+                } else {
+                    Button("在 Finder 中显示") { model.revealInFinder(paperId) }
+                }
+                if p.translation.hasBilingual { Button("查看双语对照") { mode = .bilingual } }
+            }
+            .controlSize(.large)
+        }
     }
 
     func headline(_ p: Paper) -> String {
@@ -846,6 +1047,8 @@ struct TranslationStatusView: View {
 struct SelectionAssistCard: View {
     @Bindable var assist: SelectionAssist
     var width: CGFloat = 400
+    /// 浮窗开着时工具条不显示，在这里也能直接高亮
+    var onHighlight: ((String) -> Void)? = nil
     var onAsk: () -> Void
     var onNote: () -> Void
     /// 译文的实际高度：卡片随内容伸缩，不再总是占满最大高度
@@ -878,6 +1081,7 @@ struct SelectionAssistCard: View {
                 Button("复制") { copyToPasteboard(assist.result) }.disabled(assist.result.isEmpty)
                 Button("加入笔记", action: onNote).disabled(assist.result.isEmpty)
                 Spacer()
+                if let onHighlight { HighlightDots(onPick: onHighlight) }
                 Button("继续追问", action: onAsk)
             }
             .controlSize(.small)
@@ -891,6 +1095,25 @@ struct SelectionAssistCard: View {
     }
 
     var isExplain: Bool { if case .explain = assist.mode { return true }; return false }
+}
+
+/// 中文 PDF 里一个汉字都没有：旧版本编译出来的方块 / 空白页，提示重新编译
+struct BrokenPDFNotice: View {
+    var onRecompile: () -> Void
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text("这份中文 PDF 里没有可识别的汉字，可能是旧版本编译的（方块或空白页）。译文都在，重新编译即可，不用重新翻译。")
+                .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+            Button("重新编译", action: onRecompile).buttonStyle(.borderedProminent).controlSize(.small)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 9)
+        .frame(maxWidth: 560)
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator.opacity(0.6), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+        .padding(12)
+    }
 }
 
 /// 左下角：页码（点击跳页）、跳转后的“返回”按钮
@@ -985,7 +1208,9 @@ struct AssistOverlay: View {
                 // 选中的文字滚出视野时，浮窗贴着上下边缘，不会跑到看不见的地方
                 let y = min(max(8, preferred), max(8, geo.size.height - h - 8))
                 let x = min(max(12, r.midX - w / 2), max(12, geo.size.width - w - 12))
-                SelectionAssistCard(assist: assist, width: w, onAsk: onAsk, onNote: onNote)
+                SelectionAssistCard(assist: assist, width: w,
+                                    onHighlight: ctl.selectedText.isEmpty ? nil : { ctl.apply(.highlight($0)); assist.close() },
+                                    onAsk: onAsk, onNote: onNote)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
                     .offset(x: x, y: y)
                     .transition(.opacity)

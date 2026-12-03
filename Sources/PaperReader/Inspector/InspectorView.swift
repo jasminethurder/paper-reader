@@ -9,6 +9,8 @@ struct InspectorView: View {
     var onJump: (String, PaperAnnotation) -> Void
     /// 跳到某个 PDF 的某一页（页码从 0 开始）
     var onJumpToPage: (String, Int) -> Void = { _, _ in }
+    /// 在 PDF 里找到 AI 引用的那句话
+    var onSource: (String) -> Void = { _ in }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -37,7 +39,7 @@ struct InspectorView: View {
             Group {
                 switch tab {
                 case .summary: SummaryView(paperId: paperId)
-                case .chat: ChatView(paperId: paperId, quote: $chatQuote)
+                case .chat: ChatView(paperId: paperId, quote: $chatQuote, onSource: onSource)
                 case .notes: NotesView(paperId: paperId, onJumpToPage: onJumpToPage)
                 case .annotations: AnnotationsView(paperId: paperId, onJump: onJump)
                 case .info: InfoView(paperId: paperId)
@@ -45,6 +47,7 @@ struct InspectorView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(Palette.paper.ignoresSafeArea())
     }
 
     @ViewBuilder
@@ -169,8 +172,21 @@ struct AnnotationsView: View {
     let paperId: String
     var onJump: (String, PaperAnnotation) -> Void
     @AppStorage("annotations.doc") private var doc = "original"
+    /// 只看某种颜色（空 = 全部）
+    @State private var color = ""
+    @State private var notedOnly = false
+    @State private var query = ""
 
     static let docs: [(String, String)] = [("original", "原文 PDF"), ("translated", "中文 PDF"), ("bilingual", "双语")]
+
+    func visible(_ store: AnnotationStore) -> [PaperAnnotation] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        return store.sorted.filter { a in
+            (color.isEmpty || a.colorHex.caseInsensitiveCompare(color) == .orderedSame)
+                && (!notedOnly || !a.note.isEmpty)
+                && (q.isEmpty || a.text.localizedCaseInsensitiveContains(q) || a.note.localizedCaseInsensitiveContains(q))
+        }
+    }
 
     var body: some View {
         let store = model.annotationStore(for: paperId, doc: doc)
@@ -183,43 +199,114 @@ struct AnnotationsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .padding(10)
+            .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, store.items.isEmpty ? 10 : 7)
+            if !store.items.isEmpty { filterRow(store).padding(.horizontal, 10).padding(.bottom, 8) }
             Divider()
             if store.items.isEmpty {
                 ContentUnavailableView("还没有标注", systemImage: "highlighter",
-                                       description: Text(doc == "bilingual" ? "在双语视图中选中文字（中文或英文），点浮动工具条上的颜色即可高亮" : "在 PDF 中选中文字，点工具栏的高亮按钮（⌘⇧H）或右键选择颜色"))
+                                       description: Text(doc == "bilingual" ? "在双语视图中选中文字（中文或英文），点浮动工具条上的颜色即可高亮" : "在 PDF 中选中文字，点旁边工具条上的颜色，或直接按 1–5"))
             } else {
+                let list = visible(store)
                 List {
-                    ForEach(store.sorted) { a in
+                    ForEach(list) { a in
                         AnnotationRow(annotation: a, store: store)
                             .contentShape(Rectangle())
                             .onTapGesture { onJump(doc, a) }
                     }
                 }
                 .listStyle(.inset)
+                .overlay { if list.isEmpty { ContentUnavailableView("没有符合条件的标注", systemImage: "line.3.horizontal.decrease.circle") } }
                 HStack {
-                    Text("\(store.items.count) 条标注 · 点击跳转").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text(list.count == store.items.count ? "\(store.items.count) 条 · 点击跳转 · ⌘Z 撤销" : "\(list.count) / \(store.items.count) 条")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                     Spacer()
-                    Button("导出到笔记") { exportToNotes(store) }.controlSize(.small)
+                    Menu("导出") {
+                        Button("加到笔记") { exportToNotes(list) }
+                        Button("存为 Markdown…") { saveMarkdown(list) }
+                        if doc != "bilingual" { Button("存为带标注的 PDF…") { saveAnnotatedPDF(list) } }
+                    }
+                    .fixedSize()
+                    .controlSize(.small)
+                    .help(list.count == store.items.count ? "导出全部标注" : "只导出当前筛选出的标注")
                 }
                 .padding(10)
             }
         }
+        .onChange(of: doc) { color = ""; notedOnly = false; query = "" }
     }
 
-    func exportToNotes(_ store: AnnotationStore) {
+    func filterRow(_ store: AnnotationStore) -> some View {
+        HStack(spacing: 6) {
+            // 正在筛选的颜色一直显示，否则把这种颜色的标注删光后就没法取消筛选了
+            let used = HighlightColor.all.filter { c in c.hex == color || store.items.contains { $0.colorHex.caseInsensitiveCompare(c.hex) == .orderedSame } }
+            ForEach(used, id: \.hex) { c in
+                Button { color = color == c.hex ? "" : c.hex } label: {
+                    Circle().fill(Color(hex: c.hex)).frame(width: 13, height: 13)
+                        .overlay(Circle().strokeBorder(color == c.hex ? Color.primary.opacity(0.7) : .black.opacity(0.1), lineWidth: color == c.hex ? 1.5 : 1))
+                        .opacity(color.isEmpty || color == c.hex ? 1 : 0.35)
+                }
+                .buttonStyle(.plain)
+                .help("只看这种颜色")
+            }
+            Toggle(isOn: $notedOnly) { Image(systemName: "text.bubble") }
+                .toggleStyle(.button).controlSize(.mini).help("只看有批注的")
+            TextField("筛选文字", text: $query)
+                .textFieldStyle(.roundedBorder).controlSize(.small)
+        }
+    }
+
+    var docName: String { Self.docs.first { $0.0 == doc }?.1 ?? doc }
+
+    func markdown(_ list: [PaperAnnotation], title: String) -> String {
+        var out = "## \(title)\n\n"
+        for a in list {
+            out += "> " + a.text.replacingOccurrences(of: "\n", with: " ") + (doc == "bilingual" ? "\n" : "（\(NoteLinks.pageLabel(page: a.page + 1, doc: doc))）\n")
+            if !a.note.isEmpty { out += "\n" + a.note + "\n" }
+            out += "\n"
+        }
+        return out
+    }
+
+    func exportToNotes(_ list: [PaperAnnotation]) {
         let url = model.files(paperId).notes
         var notes = TextFile.read(url) ?? ""
-        let name = Self.docs.first { $0.0 == doc }?.1 ?? doc
-        notes += (notes.isEmpty ? "" : "\n\n") + "## 标注摘录（\(name)）\n\n"
-        for a in store.sorted {
-            notes += "> " + a.text.replacingOccurrences(of: "\n", with: " ") + (doc == "bilingual" ? "\n" : "（\(NoteLinks.pageLabel(page: a.page + 1, doc: doc))）\n")
-            if !a.note.isEmpty { notes += "\n" + a.note + "\n" }
-            notes += "\n"
-        }
+        notes += (notes.isEmpty ? "" : "\n\n") + markdown(list, title: "标注摘录（\(docName)）")
         try? TextFile.write(notes, to: url)
         NotificationCenter.default.post(name: .notesChanged, object: paperId)
         model.toast("已导出到笔记")
+    }
+
+    func baseName(_ suffix: String) -> String {
+        let t = (model.paper(paperId)?.displayTitle ?? "论文").components(separatedBy: CharacterSet(charactersIn: "/:\\\n")).joined(separator: " ")
+        return t.prefix(60).trimmingCharacters(in: .whitespaces) + " " + suffix
+    }
+
+    func saveMarkdown(_ list: [PaperAnnotation]) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.init(filenameExtension: "md")!]
+        panel.nameFieldStringValue = baseName("标注.md")
+        guard panel.runModal() == .OK, let u = panel.url else { return }
+        do {
+            try TextFile.write(markdown(list, title: model.paper(paperId)?.displayTitle ?? "标注"), to: u)
+            model.toast("已导出 \(list.count) 条标注", actionLabel: "显示") { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+        } catch { model.toast("导出失败：\(error.localizedDescription)", error: true) }
+    }
+
+    func saveAnnotatedPDF(_ list: [PaperAnnotation]) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = baseName(doc == "translated" ? "中文 标注版.pdf" : "标注版.pdf")
+        panel.message = "导出一份带标注的副本，可以用预览、Acrobat 等打开。原文件不变。"
+        guard panel.runModal() == .OK, let u = panel.url else { return }
+        let files = model.files(paperId)
+        let source = doc == "translated" ? files.translatedPDF : files.originalPDF
+        let supplements = files.supplementaryPDFs
+        Task {
+            do {
+                let n = try await Task.detached { try AnnotatedPDF.export(source, appending: supplements, items: list, to: u) }.value
+                model.toast("已导出 \(n) 条标注", actionLabel: "显示") { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+            } catch { model.toast("导出失败：\(error.localizedDescription)", error: true) }
+        }
     }
 }
 

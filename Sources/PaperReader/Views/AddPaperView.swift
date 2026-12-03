@@ -68,6 +68,13 @@ struct AddPaperView: View {
         .frame(width: 640, height: tab == 1 ? 560 : 440)
         .animation(.snappy, value: tab)
         .onAppear {
+            // 从引用卡片、⌘K 带过来的是标题：直接搜索
+            if !prefill.isEmpty, !AppModel.canAddLink(prefill) {
+                tab = 1
+                query = prefill
+                search(byDate: false)
+                return
+            }
             input = prefill.isEmpty ? (clipboardArxiv() ?? "") : prefill
             loadPreview()
         }
@@ -95,10 +102,11 @@ struct AddPaperView: View {
                     HStack { ProgressView().controlSize(.small); Text("正在获取论文信息…").foregroundStyle(.secondary) }
                 } else if let p = preview {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(p.title).font(.system(size: 14, weight: .semibold)).lineLimit(3)
+                        Text(title: p.title).font(.title(15)).lineLimit(3)
                         Text(p.authors.prefix(8).joined(separator: ", ") + (p.authors.count > 8 ? " 等" : ""))
                             .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
                         HStack(spacing: 6) {
+                            if let v = VenueDetector.stated(p) { VenueChip(venue: v) }
                             if let d = p.published { Chip(text: d.shortString) }
                             ForEach(p.categories.prefix(4), id: \.self) { Chip(text: $0, color: Palette.accent) }
                         }
@@ -192,10 +200,11 @@ struct AddPaperView: View {
                 List(results, id: \.id.base) { r in
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(r.title).font(.system(size: 12.5, weight: .semibold)).lineLimit(2)
+                            Text(title: r.title).font(.title(13)).lineLimit(2)
                             Text(r.authors.prefix(5).joined(separator: ", ")).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                             Text(r.abstract).font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(2)
                             HStack(spacing: 5) {
+                                if let v = VenueDetector.stated(r) { VenueChip(venue: v) }
                                 Chip(text: r.id.versioned)
                                 if let d = r.published { Chip(text: d.shortString) }
                                 if let c = r.primaryCategory { Chip(text: c, color: Palette.accent) }
@@ -248,7 +257,7 @@ struct AddPaperView: View {
         var q = query.trimmingCharacters(in: .whitespaces)
         if !category.isEmpty {
             let cat = category == "physics" ? "cat:physics*" : "cat:\(category)"
-            q = q.isEmpty ? cat : (q.contains(":") ? "(\(q)) AND \(cat)" : q.split(separator: " ").map { "all:\($0)" }.joined(separator: " AND ") + " AND \(cat)")
+            q = q.isEmpty ? cat : "(\(ArxivClient.searchQuery(q))) AND \(cat)"
         }
         guard !q.isEmpty else { return }
         searching = true
