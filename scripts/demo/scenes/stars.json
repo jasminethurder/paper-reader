@@ -1,0 +1,17 @@
+{
+  "scene": "stars", "width": 1664,
+  "segments": [
+    {"from": "click:stars-0.7", "to": "card-end-0.1"}
+  ],
+  "camera": [
+    {"at": "map-0.1", "center": [790, 350], "zoom": 1.5, "dur": 1.1},
+    {"at": "hover-0", "center": [790, 400], "zoom": 1.5, "dur": 0.9},
+    {"at": "click:star+0.1", "zoom": 1, "dur": 0.9}
+  ],
+  "captions": [
+    {"from": "click:stars-0.2", "to": "map", "text": "星图：库里的论文谁引用了谁"},
+    {"from": "map+0.3", "to": "click:star-0.1", "text": "停在一颗星上，只看它的来龙去脉"},
+    {"from": "click:star+0.1", "to": "card-end+9", "text": "点一下，列出引用和被引"}
+  ],
+  "finalHold": 1.4
+}

@@ -1,0 +1,11 @@
+{
+  "scene": "stills",
+  "items": [
+    {"name": "hours", "shots": ["still:desk-dawn+0.3", "still:desk-day+0.3", "still:desk-dusk+0.3", "still:desk-night+0.3"],
+     "crop": [592, 53, 688, 747], "columns": 4, "labels": ["晨", "昼", "暮", "夜"], "width": 1664},
+    {"name": "panels", "shots": ["still:summary+0.3", "still:venue+0.3"],
+     "crop": [880, 53, 400, 747], "columns": 2, "width": 1400},
+    {"name": "dark", "shots": ["still:shelf+0.3", "still:shelf-dark+0.3"], "layout": "split", "width": 1664},
+    {"name": "venues", "shots": ["still:shelf-venue+0.3"], "width": 1664}
+  ]
+}

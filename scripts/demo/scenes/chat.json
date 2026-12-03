@@ -1,0 +1,19 @@
+{
+  "scene": "chat", "width": 1664,
+  "segments": [
+    {"from": "click:question-0.8", "to": "send+1.0"},
+    {"from": "answered-1.0", "to": "answered+1.5"},
+    {"from": "click:source-0.9", "to": "source-end-0.1"}
+  ],
+  "camera": [
+    {"at": "click:question-0.6", "center": [1010, 610], "zoom": 1.9, "dur": 0.9},
+    {"at": "send+0.05", "center": [1010, 300], "zoom": 1.9, "dur": 0.8},
+    {"at": "click:source+0.1", "zoom": 1, "dur": 0.9}
+  ],
+  "captions": [
+    {"from": "click:question-0.4", "to": "send+0.9", "text": "对着论文直接提问"},
+    {"from": "answered-0.9", "to": "click:source-0.2", "text": "回答里的关键事实都带出处"},
+    {"from": "click:source", "to": "source-end+9", "text": "点一下出处，跳到论文里的那一段"}
+  ],
+  "finalHold": 1.4
+}

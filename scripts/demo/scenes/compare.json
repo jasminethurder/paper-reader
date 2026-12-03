@@ -1,89 +1,17 @@
 {
-  "source": "build/demo/scenes/compare/rec.mp4",
-  "meta": "build/demo/scenes/compare/rec.mp4.json",
-  "events": "build/demo/scenes/compare/events.jsonl",
-  "width": 760,
-  "view": [
-    592,
-    0,
-    848,
-    900
-  ],
+  "scene": "compare", "width": 1664,
   "segments": [
-    {
-      "from": "click:mode-side-1.4",
-      "to": "scroll-1"
-    },
-    {
-      "from": "scroll-1",
-      "to": "scroll-1+2.6",
-      "gifFps": 7
-    },
-    {
-      "from": "click:mode-bilingual-0.5",
-      "to": "click:mode-bilingual+4.3"
-    }
+    {"from": "click:side-0.7", "to": "click:side+0.12"},
+    {"from": "click:side+0.46", "to": "click:side+1.4"},
+    {"from": "side+0.1", "to": "hover2-end-0.6"},
+    {"from": "click:bilingual-0.2", "to": "click:bilingual+0.15"},
+    {"from": "bilingual+0.5", "to": "bilingual-end-1.0"}
   ],
-  "camera": [],
-  "cursor": {
-    "start": [
-      1100,
-      640
-    ],
-    "keys": [
-      {
-        "at": "click:mode-side",
-        "pos": [
-          867,
-          26
-        ],
-        "lead": 0.9
-      },
-      {
-        "at": "scroll-1-0.1",
-        "pos": [
-          800,
-          470
-        ],
-        "click": false,
-        "lead": 0.9
-      },
-      {
-        "at": "click:mode-bilingual",
-        "pos": [
-          932,
-          26
-        ],
-        "lead": 0.8
-      },
-      {
-        "at": "click:mode-bilingual+1.2",
-        "pos": [
-          1180,
-          560
-        ],
-        "click": false,
-        "lead": 0.9
-      }
-    ]
-  },
   "captions": [
-    {
-      "from": "click:mode-side-1.3",
-      "to": "scroll-1-0.1",
-      "text": "「对照」：原文和中文 PDF 左右并排"
-    },
-    {
-      "from": "scroll-1",
-      "to": "scroll-1+2.6",
-      "text": "按段落对齐，滚动一侧，另一侧跟到对应段落"
-    },
-    {
-      "from": "click:mode-bilingual-0.4",
-      "to": "click:mode-bilingual+4.3",
-      "text": "「双语」：逐段中英对照"
-    }
+    {"from": "click:side-0.6", "to": "side+0.9", "text": "原文和译文左右并排"},
+    {"from": "side+1.1", "to": "hover-end+1.1", "text": "停在一段上，对应的译文同时标出"},
+    {"from": "hover-end+1.3", "to": "hover2-end-0.7", "text": "滚动时按段落对齐"},
+    {"from": "bilingual+0.6", "to": "bilingual-end+9", "text": "双语：逐段对照，公式和图照常显示"}
   ],
-  "outGIF": "docs/media/zh/compare.gif",
-  "outMP4": "build/demo/out/compare.mp4"
+  "finalHold": 1.2
 }

@@ -1,0 +1,17 @@
+{
+  "scene": "home", "width": 1664,
+  "segments": [
+    {"from": "dawn+0.2", "to": "night+1.6"},
+    {"from": "click:shelf-0.75", "to": "click:book+2.3"}
+  ],
+  "camera": [
+    {"at": "click:shelf+0.1", "center": [930, 370], "zoom": 1.5, "dur": 1.2},
+    {"at": "click:book+0.15", "zoom": 1, "dur": 1.0}
+  ],
+  "captions": [
+    {"from": "dawn+0.5", "to": "night+1.6", "text": "案头：远山随时辰变化，晨、昼、暮、夜"},
+    {"from": "click:shelf+0.2", "to": "click:book-0.3", "text": "书架：每篇论文都有自己的封面"},
+    {"from": "click:book-0.1", "to": "opened+9", "text": "点一本，翻开就读"}
+  ],
+  "finalHold": 1.2
+}

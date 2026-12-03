@@ -1,0 +1,16 @@
+{
+  "scene": "read", "width": 1664,
+  "segments": [
+    {"from": "steps-0.3", "to": "peek-end-0.1"},
+    {"from": "cite-1.1", "to": "cite-end-0.3"}
+  ],
+  "camera": [
+    {"at": "steps-0.2", "center": [610, 381], "zoom": 1.42, "dur": 1.1}
+  ],
+  "captions": [
+    {"from": "steps+0.2", "to": "highlight-end", "text": "选中文字，高亮、翻译、解释、提问都在手边"},
+    {"from": "highlight-end+0.2", "to": "peek-end-0.2", "text": "按住 ⌥ 点一段，看这一段的原文"},
+    {"from": "cite-1.0", "to": "cite-end+9", "text": "停在引用上，看是哪一篇，库里有的直接打开"}
+  ],
+  "finalHold": 1.4
+}

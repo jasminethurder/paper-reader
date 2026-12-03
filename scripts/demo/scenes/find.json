@@ -1,0 +1,19 @@
+{
+  "scene": "find", "width": 1664,
+  "segments": [
+    {"from": "open-0.7", "to": "pinyin+1.9"},
+    {"from": "clear-0.2", "to": "pick-0.9"},
+    {"from": "pick-0.3", "to": "pick+3.0"}
+  ],
+  "camera": [
+    {"at": "open+0.15", "center": [640, 335], "zoom": 1.65, "dur": 0.9},
+    {"at": "pick+0.05", "zoom": 1, "dur": 0.7},
+    {"at": "pick+1.2", "center": [820, 220], "zoom": 1.75, "dur": 0.9}
+  ],
+  "captions": [
+    {"from": "open-0.5", "to": "pinyin+1.8", "text": "⌘K：按标题、作者或拼音首字母找论文"},
+    {"from": "clear", "to": "pick-0.1", "text": "也找得到正文里的一句话"},
+    {"from": "pick+0.1", "to": "picked+9", "text": "回车，直接翻到那一处"}
+  ],
+  "finalHold": 1.4
+}

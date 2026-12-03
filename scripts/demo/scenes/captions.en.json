@@ -1,15 +1,38 @@
 {
+  "案头：远山随时辰变化，晨、昼、暮、夜": "The desk: mountains that follow the time of day",
+  "书架：每篇论文都有自己的封面": "The shelf: every paper gets its own cover",
+  "点一本，翻开就读": "Pick one, and the book opens",
+
   "粘贴 arXiv 链接，点「添加」": "Paste an arXiv link and click 添加 (Add)",
-  "自动下载 PDF 和 LaTeX 源码": "The PDF and LaTeX source download automatically",
-  "下载完就能读，同时自动开始翻译": "Start reading right away; translation starts automatically",
-  "点「开始翻译」": "Click 开始翻译 (Start translation)",
-  "Codex 翻译 LaTeX 源码（88 段，约 1 分钟）": "Codex translates the LaTeX source (88 paragraphs, about a minute)",
-  "重新编译成中文 PDF，公式、图表、版式都不变": "Recompiled into a Chinese PDF with the original layout, math and figures",
-  "「对照」：原文和中文 PDF 左右并排": "对照 (Side by side): original and Chinese PDF",
-  "按段落对齐，滚动一侧，另一侧跟到对应段落": "Paragraph-aligned: scroll one side, the other follows",
-  "「双语」：逐段中英对照": "双语 (Bilingual): paragraph by paragraph",
-  "选一个关注的方向，点「搜索近期精选」": "Pick a research topic and click 搜索近期精选 (Find recent picks)",
-  "从 arXiv、HF 每日论文、官方博客和新模型里找最近的内容": "Searches arXiv, HF daily papers, official blogs and new models",
-  "Codex 挑出值得读的，写好中文标题和一句话总结": "Codex picks what's worth reading and sums each up in one line",
-  "看推荐理由和摘要，一键加入文献库并翻译": "See why it's recommended; add to your library and translate in one click"
+  "PDF 和 LaTeX 源码下载好，发表的会议也认出来了": "PDF and LaTeX source arrive, and the venue is recognized",
+  "直接开始读，翻译在后台进行": "Start reading while it translates in the background",
+
+  "下载完自动开始翻译": "Translation starts right after the download",
+  "88 段，约一分钟译完": "88 paragraphs in about a minute",
+  "重新排版成中文 PDF，版式、公式、引用都在": "A typeset Chinese PDF: layout, math and citations kept",
+
+  "原文和译文左右并排": "Original and translation, side by side",
+  "停在一段上，对应的译文同时标出": "Hover over a paragraph to mark its counterpart",
+  "滚动时按段落对齐": "Scrolling stays aligned by paragraph",
+  "双语：逐段对照，公式和图照常显示": "Bilingual view, with math and figures in place",
+
+  "选中文字，高亮、翻译、解释、提问都在手边": "Select text: highlight, translate, explain or ask",
+  "按住 ⌥ 点一段，看这一段的原文": "⌥-click a paragraph to see the original",
+  "停在引用上，看是哪一篇，库里有的直接打开": "Hover over a citation to see the paper, or open it",
+
+  "对着论文直接提问": "Ask about the paper you are reading",
+  "回答里的关键事实都带出处": "Key facts in the answer carry their source",
+  "点一下出处，跳到论文里的那一段": "Click a source to jump to that paragraph",
+
+  "⌘K：按标题、作者或拼音首字母找论文": "⌘K: find a paper by title, author or pinyin initials",
+  "也找得到正文里的一句话": "It searches the full text of every paper too",
+  "回车，直接翻到那一处": "Press Return to jump right there",
+
+  "星图：库里的论文谁引用了谁": "The star map: who cites whom in your library",
+  "停在一颗星上，只看它的来龙去脉": "Hover over a star to see only its connections",
+  "点一下，列出引用和被引": "Click to list references and citations",
+
+  "选一个你关注的方向": "Pick a research topic you follow",
+  "搜索近期精选，由 Codex 挑出值得读的": "Search recent work; Codex picks what is worth reading",
+  "中文标题、一句话总结、推荐理由": "Chinese title, one-line summary, why it is recommended"
 }
